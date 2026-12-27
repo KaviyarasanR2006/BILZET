@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: retailpos_enterprise_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: retailpos_enterprise
+      POSTGRES_USER: retailpos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-retailpos_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - retailpos_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U retailpos -d retailpos_enterprise"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: retailpos_enterprise_mailpit
+    restart: unless-stopped
+    profiles: ["mail"]
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+volumes:
+  retailpos_pgdata:

@@ -1,0 +1,155 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-primary: 13 148 136;         /* #0D9488 refined teal */
+  --color-primary-deep: 15 118 110;    /* #0F766E */
+  --color-primary-fg: 255 255 255;
+  --color-accent: 245 158 11;          /* #F59E0B gold/amber */
+  --color-accent-fg: 24 24 27;
+  --color-surface: 244 246 250;        /* ultra-clean SaaS canvas */
+  --color-surface-muted: 236 241 247;
+  --color-surface-elevated: 255 255 255;
+  --color-border: 222 229 238;
+  --color-ink: 15 23 42;
+  --color-ink-muted: 94 109 130;
+  --app-font: 'Plus Jakarta Sans';
+  --app-radius: 0.875rem;
+}
+
+.dark {
+  --color-surface: 9 14 26;            /* deep obsidian slate */
+  --color-surface-muted: 19 28 46;
+  --color-surface-elevated: 15 23 39;
+  --color-border: 38 51 74;
+  --color-ink: 241 245 249;
+  --color-ink-muted: 148 163 184;
+}
+
+html, body, #root {
+  height: 100%;
+  overflow-x: clip;
+}
+
+body {
+  font-family: var(--app-font), 'Inter', 'Noto Sans Tamil', system-ui, -apple-system, sans-serif;
+  background-color: rgb(var(--color-surface));
+  color: rgb(var(--color-ink));
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Ambient SaaS backdrop sheen */
+.saas-canvas {
+  background-image:
+    radial-gradient(at 0% 0%, rgba(13, 148, 136, 0.06) 0px, transparent 42%),
+    radial-gradient(at 100% 0%, rgba(79, 70, 229, 0.05) 0px, transparent 40%);
+}
+.dark .saas-canvas {
+  background-image:
+    radial-gradient(at 0% 0%, rgba(20, 184, 166, 0.11) 0px, transparent 45%),
+    radial-gradient(at 100% 0%, rgba(99, 102, 241, 0.09) 0px, transparent 42%);
+}
+
+/* Glass surface utility */
+.glass-bar {
+  background-color: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.dark .glass-bar {
+  background-color: rgba(15, 23, 39, 0.82);
+}
+
+/* Subtle premium gradient button & hero surfaces */
+.btn-primary-grad {
+  background-image: linear-gradient(135deg, rgb(var(--color-primary)) 0%, #0f766e 100%);
+}
+.btn-accent-grad {
+  background-image: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+}
+.hero-mesh {
+  background:
+    radial-gradient(circle at 18% 20%, rgba(45, 212, 191, 0.28) 0%, transparent 45%),
+    radial-gradient(circle at 82% 15%, rgba(245, 158, 11, 0.22) 0%, transparent 40%),
+    radial-gradient(circle at 50% 90%, rgba(99, 102, 241, 0.25) 0%, transparent 50%),
+    linear-gradient(145deg, #0b192c 0%, #0f293a 55%, #0f3a40 100%);
+}
+
+/* Smooth page & modal micro-animations */
+@keyframes pageEnter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes modalPop {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes shimmer {
+  100% { transform: translateX(100%); }
+}
+
+.animate-page {
+  animation: pageEnter 0.22s ease-out both;
+}
+.animate-modal {
+  animation: modalPop 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.skeleton-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  animation: shimmer 1.4s infinite;
+}
+.dark .skeleton-shimmer::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+}
+
+/* Accessibility: respect user reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  .animate-page,
+  .animate-modal,
+  .skeleton-shimmer::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Smooth custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.5);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Crisp keyboard focus ring */
+:focus-visible {
+  outline: 2px solid rgb(var(--color-primary));
+  outline-offset: 2px;
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+  .touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
