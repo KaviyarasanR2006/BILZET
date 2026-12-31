@@ -1,0 +1,50 @@
+{
+  "name": "bilzet-pos-desktop",
+  "productName": "BILZET POS",
+  "version": "2.0.0",
+  "description": "BILZET POS Offline-First Windows Desktop Application (Electron + Embedded SQLite)",
+  "main": "main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron .",
+    "start:local": "electron . --local",
+    "build:win": "electron-builder --win nsis"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^36.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.bilzet.pos.desktop",
+    "productName": "BILZET POS",
+    "directories": {
+      "output": "dist-installer"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "sqliteDb.mjs",
+      "package.json",
+      {
+        "from": "../frontend/dist",
+        "to": "renderer"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}

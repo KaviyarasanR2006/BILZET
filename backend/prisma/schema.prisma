@@ -28,6 +28,11 @@ enum LoginEventType {
   OTP_EXPIRED
   OTP_RATE_LIMITED
   LOGIN_SUCCESS
+  PASSWORD_LOGIN_SUCCESS
+  PASSWORD_LOGIN_FAILED
+  PASSWORD_CHANGED
+  GOOGLE_LOGIN_SUCCESS
+  GOOGLE_LOGIN_FAILED
   LOGOUT
   SESSION_REVOKED
   ACCESS_DENIED
@@ -48,6 +53,7 @@ enum InvoiceStatus {
   COMPLETED
   PARTIALLY_RETURNED
   RETURNED
+  CANCELLED
 }
 
 enum PaymentStatus {
@@ -82,6 +88,7 @@ enum StockMovementType {
   OPENING
   PURCHASE_GRN
   SALE
+  SALE_CANCEL_RESTORE
   RETURN_RESTORE
   EXCHANGE_OUT
   TRANSFER_OUT
@@ -147,22 +154,24 @@ model PlatformConfig {
   platformName         String   @default("RetailPOS Enterprise")
   supportEmail         String   @default("support@retailpos.local")
   companyGstin         String   @default("")
-  defaultTrialDays     Int      @default(30)
-  defaultGstRate       Decimal  @default(18) @db.Decimal(5, 2)
-  trialGrantPlanCode   String   @default("GOLD")
-  autoDowngradeEnabled Boolean  @default(true)
-  reminderDays         Json     @default("[7, 3, 1]")
-  updatedAt            DateTime @updatedAt
+  defaultTrialDays       Int      @default(30)
+  defaultGstRate         Decimal  @default(18) @db.Decimal(5, 2)
+  trialGrantPlanCode     String   @default("GOLD")
+  autoStartTrialOnSignup Boolean  @default(true)
+  autoDowngradeEnabled   Boolean  @default(true)
+  reminderDays           Json     @default("[7, 3, 1]")
+  updatedAt              DateTime @updatedAt
 }
 
 model SubscriptionPlan {
-  id            String           @id @default(cuid())
-  code          String           @unique // FREE, SILVER, GOLD
-  name          String
-  tagline       String           @default("")
-  description   String           @default("")
-  priceInr      Decimal          @default(0) @db.Decimal(14, 2)
-  gstRate       Decimal          @default(18) @db.Decimal(5, 2)
+  id              String           @id @default(cuid())
+  code            String           @unique // FREE, SILVER, GOLD
+  name            String
+  tagline         String           @default("")
+  description     String           @default("")
+  priceInr        Decimal          @default(0) @db.Decimal(14, 2)
+  monthlyPriceInr Decimal          @default(0) @db.Decimal(14, 2)
+  gstRate         Decimal          @default(18) @db.Decimal(5, 2)
   billingCycle  PlanBillingCycle @default(ANNUAL)
   durationDays  Int              @default(365) // 0 for perpetual Free
   trialDays     Int              @default(0)   // 30 for Free plan
@@ -196,6 +205,7 @@ model Tenant {
   currentPlanId      String?
   subscriptionStatus SubscriptionStatus @default(TRIAL)
   isTrialing         Boolean            @default(true)
+  trialUsed          Boolean            @default(false)
   trialStartsAt      DateTime?
   trialEndsAt        DateTime?
   currentPeriodStart DateTime?
@@ -300,15 +310,23 @@ model Branch {
   state     String   @default("")
   stateCode String   @default("33") // Default Tamil Nadu GST state code
   pincode   String   @default("")
-  phone     String   @default("")
-  email     String   @default("")
-  gstin     String   @default("")
-  isActive  Boolean  @default(true)
-  settings  Json     @default("{}")
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  phone                String            @default("")
+  email                String            @default("")
+  gstin                String            @default("")
+  logoUrl              String?
+  signatureUrl         String?
+  sealUrl              String?
+  invoicePrefix        String?
+  invoiceFooter        String?
+  invoiceTerms         String?
+  invoiceTemplateStyle String?           @default("CLASSIC")
+  isActive             Boolean           @default(true)
+  settings             Json              @default("{}")
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
 
   tenant             Tenant?           @relation(fields: [tenantId], references: [id])
+  whatsappConfig     WhatsAppConfig?
   counters           Counter[]
   counterSessions    CounterSession[]
   users              User[]
@@ -411,19 +429,26 @@ model RolePermission {
 }
 
 model User {
-  id              String    @id @default(cuid())
-  tenantId        String?
-  email           String    @unique
-  name            String
-  employeeCode    String?   @unique
-  phone           String?
-  branchId        String?
-  roleId          String
-  preferredLocale Locale    @default(en)
-  isActive        Boolean   @default(true)
-  lastLoginAt     DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  id                 String    @id @default(cuid())
+  tenantId           String?
+  email              String    @unique
+  name               String
+  employeeCode       String?   @unique
+  phone              String?
+  passwordHash       String?
+  mustChangePassword Boolean   @default(false)
+  passwordChangedAt  DateTime?
+  authProvider       String    @default("OTP") // OTP | PASSWORD | GOOGLE
+  googleSub          String?   @unique
+  emailVerified      Boolean   @default(false)
+  dealerId           String?
+  branchId           String?
+  roleId             String
+  preferredLocale    Locale    @default(en)
+  isActive           Boolean   @default(true)
+  lastLoginAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   tenant              Tenant?           @relation(fields: [tenantId], references: [id])
   branch              Branch?           @relation(fields: [branchId], references: [id])
@@ -555,8 +580,9 @@ model Translation {
 
 model Category {
   id          String     @id @default(cuid())
+  tenantId    String?
   name        String
-  slug        String     @unique
+  slug        String
   parentId    String?
   description String     @default("")
   sortOrder   Int        @default(0)
@@ -569,18 +595,23 @@ model Category {
   products      Product[]  @relation("ProductCategory")
   subProducts   Product[]  @relation("ProductSubcategory")
 
-  @@index([parentId, isActive])
+  @@unique([tenantId, slug])
+  @@index([tenantId, parentId, isActive])
 }
 
 model Brand {
   id          String   @id @default(cuid())
-  name        String   @unique
+  tenantId    String?
+  name        String
   description String   @default("")
   isActive    Boolean  @default(true)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   products Product[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId, isActive])
 }
 
 model Unit {
@@ -595,9 +626,11 @@ model Unit {
 
 model Product {
   id               String   @id @default(cuid())
+  tenantId         String?
+  offlineId        String?  @unique
   name             String
-  sku              String   @unique
-  barcode          String?  @unique
+  sku              String
+  barcode          String?
   hsnCode          String   @default("")
   categoryId       String?
   subcategoryId    String?
@@ -632,6 +665,10 @@ model Product {
   invoiceItems      InvoiceItem[]
   returnItems       ReturnItem[]
 
+  @@unique([tenantId, sku])
+  @@unique([tenantId, barcode])
+  @@index([tenantId, name])
+  @@index([tenantId, isActive])
   @@index([name])
   @@index([sku])
   @@index([barcode])
@@ -723,7 +760,8 @@ model BranchInventory {
 
 model Supplier {
   id                 String   @id @default(cuid())
-  code               String   @unique
+  tenantId           String?
+  code               String
   name               String
   contactPerson      String   @default("")
   phone              String   @default("")
@@ -741,6 +779,8 @@ model Supplier {
   goodsReceipts  GoodsReceipt[]
   payments       SupplierPayment[]
 
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
   @@index([name])
   @@index([isActive])
 }
@@ -954,24 +994,32 @@ model Expense {
 
 model CustomerGroup {
   id          String   @id @default(cuid())
-  name        String   @unique
+  tenantId    String?
+  name        String
   discountPct Decimal  @default(0) @db.Decimal(5, 2)
   description String   @default("")
   isActive    Boolean  @default(true)
   createdAt   DateTime @default(now())
 
   customers Customer[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
 }
 
 model Customer {
   id                 String   @id @default(cuid())
-  code               String   @unique
+  tenantId           String?
+  offlineId          String?  @unique
+  code               String
   name               String
   phone              String   @default("")
   email              String   @default("")
   gstin              String   @default("")
   address            String   @default("")
   stateCode          String   @default("33")
+  logoUrl            String?
+  whatsappOptIn      Boolean  @default(true)
   groupId            String?
   loyaltyPoints      Int      @default(0)
   storeCredit        Decimal  @default(0) @db.Decimal(14, 2)
@@ -985,6 +1033,8 @@ model Customer {
   invoices  Invoice[]
   returns   ReturnRecord[]
 
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
   @@index([name])
   @@index([phone])
   @@index([email])
@@ -1064,9 +1114,20 @@ model Invoice {
   balanceReturned    Decimal       @default(0) @db.Decimal(14, 2)
   estimatedCost      Decimal       @default(0) @db.Decimal(14, 2)
   estimatedProfit    Decimal       @default(0) @db.Decimal(14, 2)
-  reprintCount       Int           @default(0)
-  notes              String        @default("")
-  createdAt          DateTime      @default(now())
+  reprintCount        Int       @default(0)
+  description         String    @default("")
+  notes               String    @default("")
+  termsAndConditions  String    @default("")
+  footerMessage       String    @default("")
+  paymentInstructions String    @default("")
+  emailStatus         String    @default("NOT_SENT") // NOT_SENT | SENT | FAILED | SMTP_UNCONFIGURED
+  emailError          String?
+  emailedAt           DateTime?
+  pdfStoragePath      String?
+  cancelledAt         DateTime?
+  cancelReason        String?
+  cancelledById       String?
+  createdAt           DateTime  @default(now())
 
   branch          Branch            @relation(fields: [branchId], references: [id])
   counter         Counter?          @relation(fields: [counterId], references: [id])
@@ -1157,6 +1218,171 @@ model InvoiceEmailLog {
   sentBy  User    @relation(fields: [sentById], references: [id])
 
   @@index([invoiceId, createdAt])
+}
+
+// ============================================================================
+// WHATSAPP BUSINESS API INTEGRATION (SHOP-WISE CONFIG & DELIVERY LOGS)
+// ============================================================================
+
+model WhatsAppConfig {
+  id                     String   @id @default(cuid())
+  tenantId               String?
+  branchId               String   @unique
+  isEnabled              Boolean  @default(false)
+  autoSendInvoice        Boolean  @default(false)
+  businessPhoneNumberId  String   @default("")
+  invoiceTemplateName    String   @default("invoice_pdf_share")
+  invoiceMessageTemplate String   @default("Hello {{customerName}}, thank you for shopping at {{businessName}}! Invoice {{invoiceNumber}} dated {{date}} for {{grandTotal}} ({{paymentStatus}}).")
+  countryCode            String   @default("91")
+  requireCustomerConsent Boolean  @default(true)
+  updatedAt              DateTime @updatedAt
+  createdAt              DateTime @default(now())
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+}
+
+model WhatsAppMessageLog {
+  id                String   @id @default(cuid())
+  tenantId          String?
+  branchId          String
+  invoiceId         String?
+  recipientPhone    String
+  templateName      String   @default("")
+  messageBody       String
+  attachmentPath    String?
+  status            String   @default("QUEUED") // QUEUED | SENT | FAILED | DISABLED_NO_CREDENTIALS | NO_CONSENT
+  providerMessageId String?
+  errorMessage      String?
+  attempts          Int      @default(1)
+  sentById          String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([branchId, createdAt])
+  @@index([invoiceId, createdAt])
+  @@index([status])
+}
+
+// ============================================================================
+// PLATFORM CA/ACCOUNTING, DEALER/RESELLER, SUPPORT & SYNC RECORDS
+// ============================================================================
+
+model PlatformExpense {
+  id            String   @id @default(cuid())
+  category      String
+  description   String
+  amount        Decimal  @db.Decimal(14, 2)
+  gstAmount     Decimal  @default(0) @db.Decimal(14, 2)
+  paymentMethod String   @default("BANK_TRANSFER")
+  vendor        String   @default("")
+  expenseDate   DateTime @default(now())
+  recordedById  String?
+  createdAt     DateTime @default(now())
+
+  @@index([expenseDate])
+  @@index([category])
+}
+
+model PlatformInvoice {
+  id              String   @id @default(cuid())
+  invoiceNumber   String   @unique
+  tenantId        String
+  tenantName      String
+  planCode        String
+  baseAmount      Decimal  @db.Decimal(14, 2)
+  gstRate         Decimal  @default(18) @db.Decimal(5, 2)
+  gstAmount       Decimal  @db.Decimal(14, 2)
+  totalAmount     Decimal  @db.Decimal(14, 2)
+  status          String   @default("PAID")
+  issuedAt        DateTime @default(now())
+  paymentId       String?
+
+  @@index([issuedAt])
+  @@index([tenantId])
+}
+
+model Dealer {
+  id                String   @id @default(cuid())
+  code              String   @unique
+  name              String
+  email             String   @unique
+  phone             String   @default("")
+  region            String   @default("")
+  referralCode      String   @unique
+  commissionPercent Decimal  @default(10) @db.Decimal(5, 2)
+  isActive          Boolean  @default(true)
+  canViewContact    Boolean  @default(true)
+  canViewBilling    Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  assignments DealerAssignment[]
+  commissions DealerCommission[]
+}
+
+model DealerAssignment {
+  id          String   @id @default(cuid())
+  dealerId    String
+  tenantId    String   @unique
+  status      String   @default("ACTIVE") // ACTIVE | PAUSED
+  onboardedAt DateTime @default(now())
+  notes       String   @default("")
+
+  dealer Dealer @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+
+  @@index([dealerId])
+}
+
+model DealerCommission {
+  id            String   @id @default(cuid())
+  dealerId      String
+  tenantId      String
+  paymentId     String?
+  baseAmount    Decimal  @db.Decimal(14, 2)
+  commissionPct Decimal  @db.Decimal(5, 2)
+  amount        Decimal  @db.Decimal(14, 2)
+  status        String   @default("PENDING") // PENDING | PAID
+  createdAt     DateTime @default(now())
+  paidAt        DateTime?
+
+  dealer Dealer @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+
+  @@index([dealerId, status])
+}
+
+model SupportTicket {
+  id          String   @id @default(cuid())
+  tenantId    String?
+  tenantName  String   @default("")
+  userEmail   String
+  subject     String
+  message     String
+  priority    String   @default("NORMAL") // LOW | NORMAL | HIGH
+  status      String   @default("OPEN")   // OPEN | IN_PROGRESS | RESOLVED
+  adminNote   String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@index([tenantId])
+}
+
+model SyncRecord {
+  id           String   @id @default(cuid())
+  tenantId     String
+  branchId     String?
+  deviceId     String
+  entityType   String
+  offlineId    String
+  cloudId      String?
+  status       String   @default("SYNCED") // SYNCED | CONFLICT | FAILED
+  errorMessage String?
+  syncedAt     DateTime @default(now())
+
+  @@unique([tenantId, entityType, offlineId])
+  @@index([tenantId, syncedAt])
 }
 
 // ============================================================================

@@ -3,6 +3,8 @@ export interface PlanLimits {
   maxUsers: number;
   maxProducts: number;
   maxInvoicesPerMonth: number;
+  maxStorageMb?: number;
+  offlineAllowed?: boolean;
 }
 
 export const ALL_FEATURE_KEYS = [
@@ -51,8 +53,8 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
   {
     code: 'FREE',
     name: 'Free',
-    tagline: '30-Day Full Gold Trial Included',
-    description: 'Start at ₹0 with 30 days of unrestricted Gold Premium access. No credit card, no auto-charge. Automatically downgrades to Free essentials after 30 days without deleting your data.',
+    tagline: 'Optional 30-Day Gold Trial Available',
+    description: 'Start free at ₹0 with up to 100 products & 100 invoices/month, basic inventory, basic invoice customization & PDF invoices. Activate a one-time 30-day Gold Premium trial anytime.',
     priceInr: 0,
     gstRate: 18,
     billingCycle: 'FREE',
@@ -62,21 +64,23 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
     sortOrder: 1,
     limits: {
       maxBranches: 1,
-      maxUsers: 2,
+      maxUsers: 1,
       maxProducts: 100,
-      maxInvoicesPerMonth: 150,
+      maxInvoicesPerMonth: 100,
+      maxStorageMb: 200,
+      offlineAllowed: false,
     },
     features: {
       core_pos: true,
       gst_invoicing: true,
       customers_suppliers: true,
       barcode_billing: false,
-      thermal_printing: false,
+      thermal_printing: true,
       batch_expiry: false,
       advanced_inventory: false,
       purchase_orders: false,
       returns_refunds: false,
-      pdf_sharing: false,
+      pdf_sharing: true,
       standard_reports: false,
       data_export: false,
       multi_branch: false,
@@ -94,7 +98,7 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
     code: 'SILVER',
     name: 'Silver',
     tagline: 'For Growing Retail Shops & Supermarkets',
-    description: 'Fast barcode billing, thermal receipts, batch/expiry tracking, returns, GST compliance reports, PDF sharing, and bulk catalog operations.',
+    description: 'Up to 2,000 products & 2,000 invoices/month with GST reports, barcode scanning, full invoice customization & email automation.',
     priceInr: 1500,
     gstRate: 18,
     billingCycle: 'ANNUAL',
@@ -103,10 +107,12 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
     isRecommended: false,
     sortOrder: 2,
     limits: {
-      maxBranches: 2,
-      maxUsers: 8,
-      maxProducts: 2500,
-      maxInvoicesPerMonth: 5000,
+      maxBranches: 1,
+      maxUsers: 3,
+      maxProducts: 2000,
+      maxInvoicesPerMonth: 2000,
+      maxStorageMb: 2000,
+      offlineAllowed: true,
     },
     features: {
       core_pos: true,
@@ -128,8 +134,8 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
       bulk_import_export: true,
       advanced_analytics: false,
       whatsapp_automation: false,
-      email_automation: false,
-      custom_branding: false,
+      email_automation: true,
+      custom_branding: true,
     },
   },
   {
@@ -149,6 +155,8 @@ export const DEFAULT_SUBSCRIPTION_PLANS: DefaultPlanDef[] = [
       maxUsers: -1,
       maxProducts: -1,
       maxInvoicesPerMonth: -1,
+      maxStorageMb: -1,
+      offlineAllowed: true,
     },
     features: {
       core_pos: true,

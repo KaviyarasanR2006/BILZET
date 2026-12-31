@@ -4,19 +4,22 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { env } from '../config/env.js';
 import { asyncHandler, AppError } from '../lib/errors.js';
-import { requireAuth, requireFeature, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requireFeature, requirePermission, requireTenantDataAccess } from '../middleware/auth.js';
 import { resolveBranchId, resolveOptionalBranchFilter } from '../lib/branch.js';
 import { calculateBill, reconcilePayments } from '../lib/billing.js';
 import { applyAtomicStockChange } from '../lib/inventory.js';
 import { nextDocumentNumber } from '../lib/sequence.js';
 import { getActiveAppConfig } from '../lib/configService.js';
+import { getTenantEntitlements } from '../lib/entitlements.js';
+import { sendWhatsAppInvoiceMessage } from '../lib/whatsapp.js';
+import { saveInvoicePdfSecurely, readStoredInvoicePdf } from '../lib/storage.js';
 import { recordAudit } from '../lib/audit.js';
 import { generateInvoicePdf } from '../lib/invoicePdf.js';
-import { sendEmail } from '../lib/email.js';
+import { buildInvoiceEmailHtml, sendEmail } from '../lib/email.js';
 import { renderTemplate } from '../lib/crypto.js';
 
 export const posRouter = Router();
-posRouter.use(requireAuth);
+posRouter.use(requireAuth, requireTenantDataAccess);
 
 // ============================================================================
 // COUNTER SESSIONS (Open / Close Cash Drawer)
@@ -221,13 +224,19 @@ const CheckoutSchema = z.object({
   billDiscountType: z.enum(['NONE', 'PERCENT', 'FLAT']).default('NONE'),
   billDiscountValue: z.coerce.number().min(0).default(0),
   loyaltyPointsToRedeem: z.coerce.number().int().min(0).default(0),
-  notes: z.string().max(400).default(''),
+  description: z.string().max(1000).optional().default(''),
+  notes: z.string().max(600).default(''),
+  termsAndConditions: z.string().max(1500).optional().default(''),
+  footerMessage: z.string().max(500).optional().default(''),
+  paymentInstructions: z.string().max(600).optional().default(''),
+  sendEmailInvoice: z.boolean().optional(),
   items: z.array(
     z.object({
       productId: z.string().min(1),
       variantId: z.string().optional().nullable(),
       batchId: z.string().optional().nullable(),
       quantity: z.coerce.number().positive().max(100000),
+      overrideUnitPrice: z.coerce.number().min(0).optional(),
       discountType: z.enum(['NONE', 'PERCENT', 'FLAT']).default('NONE'),
       discountValue: z.coerce.number().min(0).default(0),
     })
@@ -297,16 +306,31 @@ posRouter.post(
     const branch = await prisma.branch.findUnique({ where: { id: branchId } });
     if (!branch || !branch.isActive) throw new AppError(404, 'Branch not found.', 'NOT_FOUND');
 
+    // Enforce monthly invoice limit per subscription plan
+    if (req.auth!.tenantId) {
+      const ent = await getTenantEntitlements(req.auth!.tenantId);
+      if (ent.limits.maxInvoicesPerMonth !== -1 && ent.usage.invoicesThisMonth >= ent.limits.maxInvoicesPerMonth) {
+        throw new AppError(
+          402,
+          `Monthly invoice limit reached (${ent.limits.maxInvoicesPerMonth}) for your ${ent.effectivePlanName} plan. Upgrade to Silver or Gold for higher limits.`,
+          'PLAN_LIMIT_REACHED'
+        );
+      }
+    }
+
+    const branchSettings = (branch.settings && typeof branch.settings === 'object' ? branch.settings : {}) as Record<string, any>;
+    const effectivePrefix = branch.invoicePrefix || rules.invoicePrefix;
     const taxInclusive = parsed.taxInclusive ?? rules.taxInclusiveDefault;
 
     const invoice = await prisma.$transaction(async (tx) => {
-      // Load authoritative catalog records inside tx (never trust client prices!)
+      // Load authoritative catalog records inside tx (scoped to tenant!)
       const productIds = Array.from(new Set(parsed.items.map((i) => i.productId)));
       const products = await tx.product.findMany({
-        where: { id: { in: productIds }, isActive: true },
+        where: { id: { in: productIds }, tenantId: req.auth!.tenantId!, isActive: true },
         include: { unit: true, variants: true },
       });
       const productMap = new Map(products.map((p) => [p.id, p]));
+      const canEditPrice = req.auth!.permissions.has('pos.edit_price') || ['ADMIN', 'STORE_ADMIN', 'MANAGER'].includes(req.auth!.roleKey);
 
       const lineInputs = parsed.items.map((reqItem) => {
         const product = productMap.get(reqItem.productId);
@@ -318,9 +342,10 @@ posRouter.post(
           if (!variant) throw new AppError(404, `Variant not found for ${product.name}.`, 'VARIANT_NOT_FOUND');
         }
 
-        const price = parsed.saleType === 'WHOLESALE'
+        const defaultPrice = parsed.saleType === 'WHOLESALE'
           ? (variant ? (Number(variant.wholesalePrice) > 0 ? variant.wholesalePrice : variant.sellingPrice) : (Number(product.wholesalePrice) > 0 ? product.wholesalePrice : product.sellingPrice))
           : (variant ? variant.sellingPrice : product.sellingPrice);
+        const price = typeof reqItem.overrideUnitPrice === 'number' && canEditPrice ? reqItem.overrideUnitPrice : defaultPrice;
         const cost = variant ? variant.purchasePrice : product.purchasePrice;
         const mrp = variant ? variant.mrp : product.mrp;
 
@@ -408,7 +433,7 @@ posRouter.post(
       }
 
       // Generate unique sequential invoice number inside transaction
-      const invoiceNumber = await nextDocumentNumber(tx, branchId, branch.code, rules.invoicePrefix);
+      const invoiceNumber = await nextDocumentNumber(tx, branchId, branch.code, effectivePrefix);
 
       // Sort items by productId+variantId to guarantee consistent lock order and prevent deadlocks
       const sortedForStock = [...calc.items].sort((a, b) =>
@@ -470,7 +495,11 @@ posRouter.post(
           balanceReturned: recon.changeDue,
           estimatedCost: calc.estimatedCost,
           estimatedProfit: calc.estimatedProfit,
+          description: parsed.description,
           notes: parsed.notes,
+          termsAndConditions: parsed.termsAndConditions,
+          footerMessage: parsed.footerMessage,
+          paymentInstructions: parsed.paymentInstructions,
           items: {
             create: calc.items.map((ci) => ({
               productId: ci.productId,
@@ -546,9 +575,142 @@ posRouter.post(
       after: { invoiceNumber: invoice.invoiceNumber, grandTotal: invoice.grandTotal.toString() },
     });
 
-    res.status(201).json({ success: true, data: { invoice, idempotentReplay: false } });
+    // Securely generate and persist invoice PDF outside public /uploads
+    try {
+      const forceBilzet = await shouldForceBilzetBranding(invoice.branch?.tenantId);
+      const pdfBuf = await generateInvoicePdf(serializeInvoice(invoice), config, 'A4', { forceBilzetBranding: forceBilzet });
+      const storedPath = saveInvoicePdfSecurely(invoice.id, invoice.invoiceNumber, pdfBuf);
+      await prisma.invoice.update({ where: { id: invoice.id }, data: { pdfStoragePath: storedPath } });
+      (invoice as any).pdfStoragePath = storedPath;
+    } catch {
+      // Non-blocking: invoice DB record is already committed atomically
+    }
+
+    // Automatic Email Invoice Delivery when enabled and customer has an email
+    const shouldAutoEmail = Boolean(parsed.sendEmailInvoice ?? branchSettings.autoEmailInvoice ?? rules.autoEmailInvoice);
+    let emailDelivery: { status: string; recipient?: string; mode?: string } | null = null;
+    if (shouldAutoEmail && invoice.customer?.email) {
+      const dispatch = await dispatchInvoiceEmail({
+        inv: invoice,
+        recipient: invoice.customer.email,
+        config,
+        sentById: req.auth!.userId,
+      });
+      emailDelivery = { status: dispatch.status, recipient: invoice.customer.email, mode: dispatch.mode };
+    }
+
+    // Automatic WhatsApp Invoice Sharing (if shop enabled auto-send & customer has phone; safely logs DISABLED if no API keys)
+    if (invoice.customer?.phone) {
+      try {
+        const waCfg = await prisma.whatsAppConfig.findUnique({ where: { branchId } });
+        if (waCfg?.isEnabled && waCfg.autoSendInvoice) {
+          await sendWhatsAppInvoiceMessage({
+            branchId,
+            tenantId: req.auth!.tenantId,
+            invoiceId: invoice.id,
+            recipientPhone: invoice.customer.phone,
+            businessName: invoice.branch.name || config.themeConfig.businessName,
+            customerName: invoice.customer.name || 'Customer',
+            invoiceNumber: invoice.invoiceNumber,
+            date: new Date(invoice.createdAt).toLocaleDateString('en-IN'),
+            grandTotal: `${config.billingRules.currencySymbol}${Number(invoice.grandTotal).toFixed(2)}`,
+            paymentStatus: invoice.paymentStatus,
+            sentById: req.auth!.userId,
+          });
+        }
+      } catch {
+        // Non-blocking: never fail checkout because of optional WhatsApp sharing
+      }
+    }
+
+    res.status(201).json({
+      success: true,
+      data: {
+        invoice: {
+          ...invoice,
+          emailStatus: emailDelivery?.status ?? invoice.emailStatus,
+        },
+        idempotentReplay: false,
+        emailDelivery,
+      },
+    });
   })
 );
+
+async function shouldForceBilzetBranding(tenantId?: string | null): Promise<boolean> {
+  if (!tenantId) return false;
+  try {
+    const ent = await getTenantEntitlements(tenantId);
+    return ent.effectivePlanCode === 'FREE';
+  } catch {
+    return false;
+  }
+}
+
+async function dispatchInvoiceEmail(params: {
+  inv: any;
+  recipient: string;
+  config: Awaited<ReturnType<typeof getActiveAppConfig>>;
+  sentById: string;
+}) {
+  const { inv, recipient, config, sentById } = params;
+  const serialized = serializeInvoice(inv);
+  const forceBilzetBranding = await shouldForceBilzetBranding(inv.branch?.tenantId);
+  const pdfBuffer = await generateInvoicePdf(serialized, config, 'A4', { forceBilzetBranding });
+
+  const vars = {
+    businessName: config.themeConfig.businessName,
+    customerName: inv.customer?.name || 'Customer',
+    invoiceNumber: inv.invoiceNumber,
+    grandTotal: `${config.billingRules.currencySymbol}${Number(inv.grandTotal).toFixed(2)}`,
+    date: new Date(inv.createdAt).toLocaleDateString('en-IN'),
+    paymentStatus: inv.paymentStatus,
+  };
+  const subject = renderTemplate(config.notificationTemplates.invoiceEmailSubject, vars);
+  const text = renderTemplate(config.notificationTemplates.invoiceEmailBody, vars);
+  const html = buildInvoiceEmailHtml({
+    businessName: vars.businessName,
+    customerName: vars.customerName,
+    invoiceNumber: vars.invoiceNumber,
+    date: vars.date,
+    grandTotal: vars.grandTotal,
+    paymentStatus: vars.paymentStatus,
+    bodyText: text,
+    paymentInstructions: inv.paymentInstructions || config.billingRules.paymentInstructions,
+  });
+
+  const delivery = await sendEmail({
+    to: recipient,
+    subject,
+    text,
+    html,
+    attachments: [{ filename: `${inv.invoiceNumber}.pdf`, content: pdfBuffer, contentType: 'application/pdf' }],
+  });
+
+  const status = delivery.delivered ? 'SENT' : delivery.mode === 'unconfigured' ? 'SMTP_UNCONFIGURED' : 'FAILED';
+  await prisma.$transaction([
+    prisma.invoiceEmailLog.create({
+      data: {
+        invoiceId: inv.id,
+        recipient,
+        channel: 'EMAIL',
+        status: delivery.delivered ? `SENT_${delivery.mode.toUpperCase()}` : status,
+        errorMessage: delivery.error ?? null,
+        sentById,
+      },
+    }),
+    prisma.invoice.update({
+      where: { id: inv.id },
+      data: {
+        emailStatus: status,
+        emailError: delivery.error ?? null,
+        emailedAt: delivery.delivered ? new Date() : undefined,
+      },
+    }),
+  ]);
+
+  return { ...delivery, status };
+}
 
 // ============================================================================
 // INVOICES: LIST, DETAIL, REPRINT, PDF, EMAIL, WHATSAPP
@@ -691,11 +853,89 @@ posRouter.get(
     resolveBranchId(req, inv.branchId);
 
     const config = await getActiveAppConfig();
-    const pdfBuffer = await generateInvoicePdf(serializeInvoice(inv), config, format);
+    const cachedPdf = readStoredInvoicePdf(inv.pdfStoragePath);
+    const forceBilzetBranding = await shouldForceBilzetBranding(inv.branch?.tenantId);
+    const pdfBuffer = format === 'A4' && cachedPdf ? cachedPdf : await generateInvoicePdf(serializeInvoice(inv), config, format, { forceBilzetBranding });
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${inv.invoiceNumber}-${format}.pdf"`);
     res.send(pdfBuffer);
+  })
+);
+
+// ---- Cancel Invoice (atomic stock restoration, immutable CANCELLED audit record) ----
+posRouter.post(
+  '/invoices/:id/cancel',
+  requirePermission('invoices.cancel'),
+  asyncHandler(async (req, res) => {
+    const { reason } = z.object({ reason: z.string().trim().min(3, 'Cancellation reason is required.').max(300) }).parse(req.body);
+    const inv = await prisma.invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, payments: true, customer: true, branch: true },
+    });
+    if (!inv) throw new AppError(404, 'Invoice not found.', 'NOT_FOUND');
+    resolveBranchId(req, inv.branchId);
+    if (inv.status === 'CANCELLED') {
+      throw new AppError(409, 'This invoice has already been cancelled.', 'ALREADY_CANCELLED');
+    }
+
+    const cancelled = await prisma.$transaction(async (tx) => {
+      for (const item of inv.items) {
+        const remainingQty = new Decimal(item.quantity).sub(item.returnedQty);
+        if (remainingQty.gt(0)) {
+          await applyAtomicStockChange({
+            tx,
+            branchId: inv.branchId,
+            productId: item.productId,
+            variantId: item.variantId,
+            batchId: item.batchId,
+            qtyDelta: remainingQty.toFixed(3),
+            type: 'SALE_CANCEL_RESTORE',
+            unitCost: item.unitCost.toString(),
+            referenceType: 'INVOICE_CANCEL',
+            referenceId: inv.invoiceNumber,
+            reason: `Cancelled invoice ${inv.invoiceNumber}: ${reason}`,
+            performedById: req.auth!.userId,
+          });
+        }
+      }
+
+      if (inv.customer) {
+        const creditPayment = inv.payments
+          .filter((p) => p.method === 'CREDIT' || p.method === 'STORE_CREDIT')
+          .reduce((acc, p) => acc.add(p.amount), new Decimal(0));
+        await tx.customer.update({
+          where: { id: inv.customer.id },
+          data: {
+            loyaltyPoints: { decrement: inv.loyaltyEarned - inv.loyaltyRedeemed },
+            ...(creditPayment.gt(0) ? { outstandingBalance: { decrement: Decimal.min(creditPayment, new Decimal(inv.customer.outstandingBalance)).toFixed(2) } } : {}),
+          },
+        });
+      }
+
+      return tx.invoice.update({
+        where: { id: inv.id },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelReason: reason,
+          cancelledById: req.auth!.userId,
+        },
+      });
+    });
+
+    await recordAudit({
+      req,
+      branchId: inv.branchId,
+      tenantId: inv.branch.tenantId,
+      userId: req.auth!.userId,
+      action: 'INVOICE_CANCELLED',
+      entityType: 'Invoice',
+      entityId: inv.id,
+      after: { invoiceNumber: inv.invoiceNumber, reason },
+    });
+
+    res.json({ success: true, data: cancelled });
   })
 );
 
@@ -729,34 +969,30 @@ posRouter.post(
     resolveBranchId(req, inv.branchId);
 
     const config = await getActiveAppConfig();
-    const serialized = serializeInvoice(inv);
-    const pdfBuffer = await generateInvoicePdf(serialized, config, 'A4');
-
-    const vars = {
-      businessName: config.themeConfig.businessName,
-      customerName: inv.customer?.name || 'Customer',
-      invoiceNumber: inv.invoiceNumber,
-      grandTotal: `${config.billingRules.currencySymbol}${Number(inv.grandTotal).toFixed(2)}`,
-      date: inv.createdAt.toLocaleDateString('en-IN'),
-    };
-    const delivery = await sendEmail({
-      to: email,
-      subject: renderTemplate(config.notificationTemplates.invoiceEmailSubject, vars),
-      text: renderTemplate(config.notificationTemplates.invoiceEmailBody, vars),
-      attachments: [{ filename: `${inv.invoiceNumber}.pdf`, content: pdfBuffer, contentType: 'application/pdf' }],
-    });
-
-    await prisma.invoiceEmailLog.create({
-      data: {
-        invoiceId: inv.id,
-        recipient: email,
-        channel: 'EMAIL',
-        status: delivery.delivered ? `SENT_${delivery.mode.toUpperCase()}` : 'SMTP_UNCONFIGURED',
-        sentById: req.auth!.userId,
-      },
+    const delivery = await dispatchInvoiceEmail({
+      inv,
+      recipient: email,
+      config,
+      sentById: req.auth!.userId,
     });
 
     res.json({ success: true, data: delivery });
+  })
+);
+
+posRouter.get(
+  '/invoices/:id/email-logs',
+  requirePermission('invoices.view'),
+  asyncHandler(async (req, res) => {
+    const inv = await prisma.invoice.findUnique({ where: { id: req.params.id }, select: { id: true, branchId: true } });
+    if (!inv) throw new AppError(404, 'Invoice not found.', 'NOT_FOUND');
+    resolveBranchId(req, inv.branchId);
+    const logs = await prisma.invoiceEmailLog.findMany({
+      where: { invoiceId: inv.id },
+      orderBy: { createdAt: 'desc' },
+      include: { sentBy: { select: { name: true } } },
+    });
+    res.json({ success: true, data: logs });
   })
 );
 

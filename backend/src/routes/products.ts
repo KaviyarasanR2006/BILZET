@@ -12,14 +12,15 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { env } from '../config/env.js';
 import { asyncHandler, AppError } from '../lib/errors.js';
-import { requireAuth, requireFeature, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requireFeature, requirePermission, requireTenantDataAccess } from '../middleware/auth.js';
 import { resolveBranchId, resolveOptionalBranchFilter } from '../lib/branch.js';
 import { applyAtomicStockChange } from '../lib/inventory.js';
+import { getTenantEntitlements } from '../lib/entitlements.js';
 import { recordAudit } from '../lib/audit.js';
 import { sanitizeCsvCell } from '../lib/crypto.js';
 
 export const productsRouter = Router();
-productsRouter.use(requireAuth);
+productsRouter.use(requireAuth, requireTenantDataAccess);
 
 const ALLOWED_IMG = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const imgUpload = multer({
@@ -69,17 +70,21 @@ const ProductSchema = z.object({
   minStockLevel: z.coerce.number().min(0).default(5),
   reorderLevel: z.coerce.number().min(0).default(10),
   isFrequentlySold: z.boolean().default(false),
+  isActive: z.boolean().default(true),
   openingStock: z.coerce.number().min(0).optional(),
+  newStockQty: z.coerce.number().min(0).optional(),
+  stockReason: z.string().max(300).optional(),
 });
 
-// ---- Catalog Meta: Categories, Brands, Units ----
+// ---- Catalog Meta: Categories, Brands, Units (Tenant-Scoped) ----
 productsRouter.get(
   '/meta',
   requirePermission('products.view'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const tid = req.auth!.tenantId!;
     const [categories, brands, units] = await Promise.all([
-      prisma.category.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
-      prisma.brand.findMany({ orderBy: { name: 'asc' } }),
+      prisma.category.findMany({ where: { tenantId: tid }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+      prisma.brand.findMany({ where: { tenantId: tid }, orderBy: { name: 'asc' } }),
       prisma.unit.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } }),
     ]);
     res.json({ success: true, data: { categories, brands, units } });
@@ -97,7 +102,7 @@ productsRouter.post(
       sortOrder: z.coerce.number().int().default(0),
     }).parse(req.body);
     const slug = parsed.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + crypto.randomBytes(2).toString('hex');
-    const category = await prisma.category.create({ data: { ...parsed, slug, parentId: parsed.parentId || null } });
+    const category = await prisma.category.create({ data: { ...parsed, tenantId: req.auth!.tenantId!, slug, parentId: parsed.parentId || null } });
     res.status(201).json({ success: true, data: category });
   })
 );
@@ -107,7 +112,7 @@ productsRouter.post(
   requirePermission('catalog.manage'),
   asyncHandler(async (req, res) => {
     const parsed = z.object({ name: z.string().trim().min(1).max(100), description: z.string().max(300).default('') }).parse(req.body);
-    const brand = await prisma.brand.create({ data: parsed });
+    const brand = await prisma.brand.create({ data: { ...parsed, tenantId: req.auth!.tenantId! } });
     res.status(201).json({ success: true, data: brand });
   })
 );
@@ -116,7 +121,6 @@ productsRouter.post(
 productsRouter.get(
   '/barcode/:code',
   requirePermission('products.view'),
-  requireFeature('barcode_billing'),
   asyncHandler(async (req, res) => {
     const code = req.params.code.trim().slice(0, 48);
     if (!code || !/^[A-Za-z0-9\-_]+$/.test(code)) {
@@ -150,6 +154,7 @@ productsRouter.get(
 
     const products = await prisma.product.findMany({
       where: {
+        tenantId: req.auth!.tenantId!,
         isActive: true,
         OR: [
           { barcode: q },
@@ -222,6 +227,7 @@ productsRouter.get(
     const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
     const branchId = resolveOptionalBranchFilter(req, typeof req.query.branchId === 'string' ? req.query.branchId : undefined);
     const products = await prisma.product.findMany({
+      where: { tenantId: req.auth!.tenantId! },
       orderBy: { name: 'asc' },
       include: {
         category: true,
@@ -314,9 +320,11 @@ productsRouter.post(
 
     const [units, categories, brands] = await Promise.all([
       prisma.unit.findMany(),
-      prisma.category.findMany(),
-      prisma.brand.findMany(),
+      prisma.category.findMany({ where: { tenantId: req.auth!.tenantId! } }),
+      prisma.brand.findMany({ where: { tenantId: req.auth!.tenantId! } }),
     ]);
+    const importEnt = req.auth!.tenantId ? await getTenantEntitlements(req.auth!.tenantId) : null;
+    let currentProductCount = importEnt ? importEnt.usage.products : 0;
     const unitByCode = new Map(units.map((u) => [u.code.toUpperCase(), u.id]));
     const defaultUnitId = unitByCode.get('PCS') ?? units[0]?.id;
     const catByName = new Map(categories.map((c) => [c.name.toLowerCase(), c.id]));
@@ -329,6 +337,10 @@ productsRouter.post(
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
       const rowNum = i + 2;
+      if (importEnt && importEnt.limits.maxProducts !== -1 && currentProductCount >= importEnt.limits.maxProducts) {
+        errors.push({ row: rowNum, message: `Product limit reached (${importEnt.limits.maxProducts}) for ${importEnt.effectivePlanName} plan.` });
+        continue;
+      }
       const sku = String(r.SKU ?? r.sku ?? '').trim();
       const name = String(r.Name ?? r.name ?? '').trim();
       const barcode = String(r.Barcode ?? r.barcode ?? '').trim() || null;
@@ -340,7 +352,10 @@ productsRouter.post(
 
       try {
         const dup = await prisma.product.findFirst({
-          where: { OR: [{ sku }, ...(barcode ? [{ barcode }] : [])] },
+          where: {
+            tenantId: req.auth!.tenantId!,
+            OR: [{ sku }, ...(barcode ? [{ barcode }] : [])],
+          },
         });
         if (dup) {
           errors.push({ row: rowNum, sku, message: `Duplicate SKU or barcode (${sku}${barcode ? ` / ${barcode}` : ''}).` });
@@ -361,6 +376,7 @@ productsRouter.post(
         await prisma.$transaction(async (tx) => {
           const product = await tx.product.create({
             data: {
+              tenantId: req.auth!.tenantId!,
               sku,
               barcode,
               name,
@@ -395,6 +411,7 @@ productsRouter.post(
           }
         });
         imported++;
+        currentProductCount++;
       } catch (e: any) {
         errors.push({ row: rowNum, sku, message: e?.message ?? 'Failed to import row.' });
       }
@@ -439,6 +456,7 @@ productsRouter.get(
     };
 
     const where: Prisma.ProductWhereInput = {
+      tenantId: req.auth!.tenantId!,
       ...(status === 'active' ? { isActive: true } : status === 'archived' ? { isActive: false } : {}),
       ...(categoryId ? { OR: [{ categoryId }, { subcategoryId: categoryId }] } : {}),
       ...(brandId ? { brandId } : {}),
@@ -530,6 +548,55 @@ productsRouter.post(
   })
 );
 
+// ---- Single Product Details + Stock Movement History ----
+productsRouter.get(
+  '/:id',
+  requirePermission('products.view'),
+  asyncHandler(async (req, res) => {
+    const branchId = resolveOptionalBranchFilter(req, typeof req.query.branchId === 'string' ? req.query.branchId : undefined);
+    const product = await prisma.product.findFirst({
+      where: { id: req.params.id, tenantId: req.auth!.tenantId! },
+      include: {
+        unit: true,
+        category: true,
+        subcategory: true,
+        brand: true,
+        variants: { where: { isActive: true } },
+        inventories: branchId ? { where: { branchId } } : true,
+        stockMovements: {
+          where: branchId ? { branchId } : undefined,
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+          include: { performedBy: { select: { name: true } }, branch: { select: { code: true, name: true } } },
+        },
+      },
+    });
+    if (!product) throw new AppError(404, 'Product not found.', 'NOT_FOUND');
+    const stockOnHand = product.inventories.filter((i) => i.variantId === null).reduce((acc, i) => acc + Number(i.qtyOnHand), 0);
+    res.json({
+      success: true,
+      data: {
+        ...product,
+        purchasePrice: Number(product.purchasePrice),
+        sellingPrice: Number(product.sellingPrice),
+        mrp: Number(product.mrp),
+        wholesalePrice: Number(product.wholesalePrice),
+        gstRate: Number(product.gstRate),
+        minStockLevel: Number(product.minStockLevel),
+        reorderLevel: Number(product.reorderLevel),
+        stockOnHand,
+        stockMovements: product.stockMovements.map((m) => ({
+          ...m,
+          qtyDelta: Number(m.qtyDelta),
+          balanceBefore: Number(m.balanceBefore),
+          balanceAfter: Number(m.balanceAfter),
+          unitCost: Number(m.unitCost),
+        })),
+      },
+    });
+  })
+);
+
 // ---- Create Product ----
 productsRouter.post(
   '/',
@@ -538,9 +605,22 @@ productsRouter.post(
     const data = ProductSchema.parse(req.body);
     const barcode = data.barcode?.trim() || null;
 
-    // Explicit duplicate validation for clear messages
+    // Enforce product limit per subscription plan
+    if (req.auth!.tenantId) {
+      const ent = await getTenantEntitlements(req.auth!.tenantId);
+      if (ent.limits.maxProducts !== -1 && ent.usage.products >= ent.limits.maxProducts) {
+        throw new AppError(
+          402,
+          `Product limit reached (${ent.limits.maxProducts}) for your ${ent.effectivePlanName} plan. Upgrade to Silver (2,000) or Gold (Unlimited) to add more products.`,
+          'PLAN_LIMIT_REACHED'
+        );
+      }
+    }
+
+    // Explicit tenant-scoped duplicate validation for clear messages
     const existing = await prisma.product.findFirst({
       where: {
+        tenantId: req.auth!.tenantId!,
         OR: [
           { sku: { equals: data.sku, mode: 'insensitive' } },
           ...(barcode ? [{ barcode }] : []),
@@ -563,6 +643,7 @@ productsRouter.post(
     const product = await prisma.$transaction(async (tx) => {
       const created = await tx.product.create({
         data: {
+          tenantId: req.auth!.tenantId!,
           name: data.name,
           sku: data.sku.toUpperCase(),
           barcode,
@@ -614,7 +695,7 @@ productsRouter.put(
   requirePermission('products.edit'),
   asyncHandler(async (req, res) => {
     const data = ProductSchema.partial().parse(req.body);
-    const existing = await prisma.product.findUnique({ where: { id: req.params.id } });
+    const existing = await prisma.product.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
     if (!existing) throw new AppError(404, 'Product not found.', 'NOT_FOUND');
 
     const nextSku = data.sku ? data.sku.toUpperCase() : undefined;
@@ -623,6 +704,7 @@ productsRouter.put(
     if (nextSku || nextBarcode) {
       const conflict = await prisma.product.findFirst({
         where: {
+          tenantId: req.auth!.tenantId!,
           id: { not: existing.id },
           OR: [
             ...(nextSku ? [{ sku: { equals: nextSku, mode: 'insensitive' as const } }] : []),
@@ -635,15 +717,40 @@ productsRouter.put(
       }
     }
 
-    const { openingStock: _ignored, ...updateData } = data;
-    const updated = await prisma.product.update({
-      where: { id: existing.id },
-      data: {
-        ...updateData,
-        ...(nextSku !== undefined ? { sku: nextSku } : {}),
-        ...(nextBarcode !== undefined ? { barcode: nextBarcode } : {}),
-      },
-      include: { unit: true, category: true, brand: true },
+    const { openingStock: _ignored, newStockQty, stockReason, ...updateData } = data;
+    const branchId = req.auth!.activeBranchId || req.auth!.branchId;
+    const updated = await prisma.$transaction(async (tx) => {
+      const p = await tx.product.update({
+        where: { id: existing.id },
+        data: {
+          ...updateData,
+          ...(nextSku !== undefined ? { sku: nextSku } : {}),
+          ...(nextBarcode !== undefined ? { barcode: nextBarcode } : {}),
+        },
+        include: { unit: true, category: true, brand: true },
+      });
+      // Optional atomic stock update during edit (always creates tracked StockMovement!)
+      if (typeof newStockQty === 'number' && Number.isFinite(newStockQty) && branchId) {
+        const curInv = await tx.branchInventory.findUnique({ where: { stockKey: `${branchId}::${p.id}::BASE` } });
+        const curQty = curInv ? Number(curInv.qtyOnHand) : 0;
+        const delta = Number((newStockQty - curQty).toFixed(3));
+        if (delta !== 0) {
+          await applyAtomicStockChange({
+            tx,
+            branchId,
+            productId: p.id,
+            qtyDelta: delta,
+            type: delta > 0 ? 'ADJUSTMENT_ADD' : 'ADJUSTMENT_SUB',
+            unitCost: Number(p.purchasePrice),
+            referenceType: 'PRODUCT_EDIT',
+            referenceId: p.id,
+            reason: stockReason?.trim() || 'Stock updated from product edit',
+            performedById: req.auth!.userId,
+            allowNegative: false,
+          });
+        }
+      }
+      return p;
     });
 
     await recordAudit({ req, userId: req.auth!.userId, action: 'PRODUCT_UPDATED', entityType: 'Product', entityId: updated.id, before: existing, after: updated });
@@ -656,7 +763,9 @@ productsRouter.post(
   '/:id/archive',
   requirePermission('products.archive'),
   asyncHandler(async (req, res) => {
-    const updated = await prisma.product.update({ where: { id: req.params.id }, data: { isActive: false } });
+    const prod = await prisma.product.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!prod) throw new AppError(404, 'Product not found.', 'NOT_FOUND');
+    const updated = await prisma.product.update({ where: { id: prod.id }, data: { isActive: false } });
     await recordAudit({ req, userId: req.auth!.userId, action: 'PRODUCT_ARCHIVED', entityType: 'Product', entityId: updated.id });
     res.json({ success: true, data: updated });
   })
@@ -666,9 +775,51 @@ productsRouter.post(
   '/:id/restore',
   requirePermission('products.archive'),
   asyncHandler(async (req, res) => {
-    const updated = await prisma.product.update({ where: { id: req.params.id }, data: { isActive: true } });
+    const prod = await prisma.product.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!prod) throw new AppError(404, 'Product not found.', 'NOT_FOUND');
+    const updated = await prisma.product.update({ where: { id: prod.id }, data: { isActive: true } });
     await recordAudit({ req, userId: req.auth!.userId, action: 'PRODUCT_RESTORED', entityType: 'Product', entityId: updated.id });
     res.json({ success: true, data: updated });
+  })
+);
+
+// ---- Safe Delete Product (deletes only if unreferenced, else archives to protect invoice history) ----
+productsRouter.delete(
+  '/:id',
+  requirePermission('products.archive'),
+  asyncHandler(async (req, res) => {
+    const product = await prisma.product.findFirst({
+      where: { id: req.params.id, tenantId: req.auth!.tenantId! },
+      include: {
+        _count: {
+          select: { invoiceItems: true, returnItems: true, purchaseItems: true, receiptItems: true, transferItems: true, stockMovements: true },
+        },
+      },
+    });
+    if (!product) throw new AppError(404, 'Product not found.', 'NOT_FOUND');
+
+    const hasHistory =
+      product._count.invoiceItems > 0 ||
+      product._count.returnItems > 0 ||
+      product._count.purchaseItems > 0 ||
+      product._count.receiptItems > 0 ||
+      product._count.transferItems > 0 ||
+      product._count.stockMovements > 0;
+
+    if (hasHistory) {
+      const archived = await prisma.product.update({ where: { id: product.id }, data: { isActive: false } });
+      await recordAudit({ req, userId: req.auth!.userId, action: 'PRODUCT_ARCHIVED', entityType: 'Product', entityId: product.id, after: { reason: 'delete_requested_with_history' } });
+      res.json({ success: true, data: { deleted: false, archived: true, product: archived, message: 'Product has transaction history so it was safely archived instead of permanently deleted.' } });
+      return;
+    }
+
+    await prisma.$transaction([
+      prisma.branchInventory.deleteMany({ where: { productId: product.id } }),
+      prisma.productBatch.deleteMany({ where: { productId: product.id } }),
+      prisma.product.delete({ where: { id: product.id } }),
+    ]);
+    await recordAudit({ req, userId: req.auth!.userId, action: 'PRODUCT_DELETED', entityType: 'Product', entityId: product.id, before: { sku: product.sku, name: product.name } });
+    res.json({ success: true, data: { deleted: true, archived: false, message: 'Product deleted permanently.' } });
   })
 );
 

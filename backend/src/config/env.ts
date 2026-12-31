@@ -39,15 +39,32 @@ const EnvSchema = z.object({
     .transform((v) => v === 'true' || v === '1'),
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASS: z.string().optional().default(''),
-  SMTP_FROM: z.string().optional().default('RetailPOS Enterprise <noreply@example.com>'),
+  SMTP_PASSWORD: z.string().optional().default(''),
+  SMTP_FROM_EMAIL: z.string().optional().default(''),
+  SMTP_FROM_NAME: z.string().optional().default('BILZET'),
+  SMTP_FROM: z.string().optional().default(''),
   UPLOAD_DIR: z.string().default('./uploads'),
   MAX_UPLOAD_MB: z.coerce.number().min(1).max(25).default(5),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().int().min(10).default(600),
   OTP_RATE_LIMIT_MAX: z.coerce.number().int().min(3).default(15),
+  WHATSAPP_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
   WHATSAPP_COUNTRY_CODE: z.string().default('91'),
+  WHATSAPP_API_URL: z.string().optional().default('https://graph.facebook.com/v20.0'),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().optional().default(''),
+  WHATSAPP_ACCESS_TOKEN: z.string().optional().default(''),
   WHATSAPP_PROVIDER_URL: z.string().optional().default(''),
   WHATSAPP_PROVIDER_TOKEN: z.string().optional().default(''),
+  GOOGLE_CLIENT_ID: z.string().optional().default(''),
+  GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
+  GOOGLE_REDIRECT_URI: z.string().optional().default(''),
+  GOOGLE_CALLBACK_URL: z.string().optional().default(''),
+  SUPER_ADMIN_EMAIL: z.string().optional().default(''),
+  SOFTWARE_VERSION: z.string().optional().default('2.0.0'),
+  STORAGE_DIR: z.string().optional().default('./storage'),
   RAZORPAY_KEY_ID: z.string().optional().default(''),
   RAZORPAY_KEY_SECRET: z.string().optional().default(''),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(''),
@@ -84,13 +101,36 @@ if (raw.NODE_ENV === 'production') {
 const ephemeralSessionSecret = crypto.randomBytes(32).toString('hex');
 const ephemeralOtpSecret = crypto.randomBytes(32).toString('hex');
 
+const resolvedSmtpPassword = raw.SMTP_PASSWORD || raw.SMTP_PASS || '';
+const resolvedFromEmail = raw.SMTP_FROM_EMAIL || raw.SMTP_USER || 'noreply@bilzet.local';
+const resolvedSmtpFrom =
+  raw.SMTP_FROM || `"${raw.SMTP_FROM_NAME || 'BILZET'}" <${resolvedFromEmail}>`;
+const baseOrigins = raw.APP_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean);
+const devOrigins = raw.NODE_ENV !== 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : [];
+
+const resolvedGoogleRedirectUri =
+  raw.GOOGLE_REDIRECT_URI ||
+  raw.GOOGLE_CALLBACK_URL ||
+  'http://localhost:4000/api/v1/auth/google/callback';
+const googlePlaceholders = new Set(['your_client_id', 'your_client_secret', 'changeme', '']);
+
 export const env = {
   ...raw,
+  SMTP_PASS: resolvedSmtpPassword,
+  SMTP_PASSWORD: resolvedSmtpPassword,
+  SMTP_FROM_EMAIL: resolvedFromEmail,
+  SMTP_FROM: resolvedSmtpFrom,
+  SMTP_IS_LOCAL_CAPTURE: ['localhost', '127.0.0.1', 'mailpit', 'mailhog'].includes((raw.SMTP_HOST || '').toLowerCase()),
   SESSION_SECRET: raw.SESSION_SECRET ?? ephemeralSessionSecret,
   OTP_SECRET: raw.OTP_SECRET ?? ephemeralOtpSecret,
-  ALLOWED_ORIGINS: raw.APP_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean),
+  ALLOWED_ORIGINS: Array.from(new Set([...baseOrigins, ...devOrigins])),
   MAX_UPLOAD_BYTES: raw.MAX_UPLOAD_MB * 1024 * 1024,
   UPLOAD_ABS_DIR: path.resolve(process.cwd(), raw.UPLOAD_DIR),
+  STORAGE_ABS_DIR: path.resolve(process.cwd(), raw.STORAGE_DIR),
+  GOOGLE_REDIRECT_URI: resolvedGoogleRedirectUri,
+  GOOGLE_OAUTH_CONFIGURED:
+    !googlePlaceholders.has(raw.GOOGLE_CLIENT_ID.trim().toLowerCase()) &&
+    !googlePlaceholders.has(raw.GOOGLE_CLIENT_SECRET.trim().toLowerCase()),
   IS_PROD: raw.NODE_ENV === 'production',
   IS_TEST: raw.NODE_ENV === 'test',
 };

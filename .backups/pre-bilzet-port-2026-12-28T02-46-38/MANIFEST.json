@@ -1,0 +1,43 @@
+{
+  "createdAt": "2026-12-28T02:46:38.357Z",
+  "source": "C:/Users/kaviy/.gemini/antigravity/scratch/RetailPOS_Enterprise",
+  "target": "C:/Users/kaviy/OneDrive/Desktop/BILZET-POS",
+  "backedUpFiles": [
+    ".env.example",
+    "backend/prisma/schema.prisma",
+    "backend/prisma/seed.ts",
+    "backend/src/config/defaults.ts",
+    "backend/src/config/env.ts",
+    "backend/src/lib/email.ts",
+    "backend/src/lib/invoicePdf.ts",
+    "backend/src/routes/admin.ts",
+    "backend/src/routes/auth.ts",
+    "backend/src/routes/parties.ts",
+    "backend/src/routes/pos.ts",
+    "frontend/index.html",
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "frontend/src/components/Layout.tsx",
+    "frontend/src/context/AppContext.tsx",
+    "frontend/src/main.tsx",
+    "frontend/src/pages/AdminCenterPage.tsx",
+    "frontend/src/pages/CustomersPage.tsx",
+    "frontend/src/pages/InvoicesPage.tsx",
+    "frontend/src/pages/LoginPage.tsx",
+    "frontend/src/pages/PosPage.tsx",
+    "frontend/src/types/index.ts"
+  ],
+  "newlyAddedFiles": [
+    "frontend/public/bilzet-icon.svg",
+    "frontend/public/manifest.webmanifest",
+    "frontend/public/sw.js",
+    "frontend/src/components/CameraScannerModal.tsx",
+    "frontend/src/lib/offlineDb.ts",
+    "frontend/src/lib/offlineSync.ts"
+  ],
+  "preservedUntouched": [
+    "package.json",
+    "package-lock.json",
+    "backend/.env"
+  ]
+}

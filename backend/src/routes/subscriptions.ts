@@ -110,6 +110,39 @@ async function activatePaidSubscription(params: {
       },
     });
 
+    // Platform CA/Accounting invoice record (strictly platform subscription billing — never tenant-private bills)
+    await tx.platformInvoice.create({
+      data: {
+        invoiceNumber: `PINV-${payment.receiptNumber}`,
+        tenantId: payment.tenantId,
+        tenantName: payment.tenant.name,
+        planCode: payment.plan.code,
+        baseAmount: payment.baseAmount,
+        gstRate: payment.gstRate,
+        gstAmount: payment.gstAmount,
+        totalAmount: payment.totalAmount,
+        status: 'PAID',
+        paymentId: payment.id,
+      },
+    });
+
+    // Automatically record dealer commission if tenant was onboarded by a dealer
+    const dealerAssign = await tx.dealerAssignment.findUnique({ where: { tenantId: payment.tenantId }, include: { dealer: true } });
+    if (dealerAssign?.dealer?.isActive) {
+      const commAmt = new Decimal(payment.baseAmount).mul(dealerAssign.dealer.commissionPercent).div(100).toDecimalPlaces(2);
+      await tx.dealerCommission.create({
+        data: {
+          dealerId: dealerAssign.dealerId,
+          tenantId: payment.tenantId,
+          paymentId: payment.id,
+          baseAmount: payment.baseAmount,
+          commissionPct: dealerAssign.dealer.commissionPercent,
+          amount: commAmt.toFixed(2),
+          status: 'PENDING',
+        },
+      });
+    }
+
     return { payment: updatedPayment, subscription: sub, alreadyActivated: false };
   });
 }
@@ -269,6 +302,28 @@ subscriptionsRouter.get(
   })
 );
 
+// ---- Support Ticket Submission (Tenant -> Super Admin Support Desk) ----
+subscriptionsRouter.post(
+  '/support-ticket',
+  asyncHandler(async (req, res) => {
+    const parsed = z.object({
+      subject: z.string().trim().min(3).max(160),
+      message: z.string().trim().min(5).max(2000),
+      priority: z.enum(['LOW', 'NORMAL', 'HIGH']).default('NORMAL'),
+    }).parse(req.body);
+    const tenant = req.auth!.tenantId ? await prisma.tenant.findUnique({ where: { id: req.auth!.tenantId }, select: { name: true } }) : null;
+    const ticket = await prisma.supportTicket.create({
+      data: {
+        tenantId: req.auth!.tenantId,
+        tenantName: tenant?.name || '',
+        userEmail: req.auth!.email,
+        ...parsed,
+      },
+    });
+    res.status(201).json({ success: true, data: ticket });
+  })
+);
+
 subscriptionsRouter.post(
   '/notifications/:id/read',
   asyncHandler(async (req, res) => {
@@ -277,6 +332,96 @@ subscriptionsRouter.post(
       data: { readAt: new Date() },
     });
     res.json({ success: true, data: { read: true } });
+  })
+);
+
+// ---- Optional One-Time 30-Day Gold Premium Trial Activation ----
+subscriptionsRouter.post(
+  '/activate-trial',
+  requirePermission('subscription.manage'),
+  asyncHandler(async (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    if (!tenantId) {
+      throw new AppError(400, 'Platform admin accounts do not activate tenant trials.', 'PLATFORM_ADMIN');
+    }
+
+    const [tenant, platform, freePlan] = await Promise.all([
+      prisma.tenant.findUnique({ where: { id: tenantId }, include: { currentPlan: true } }),
+      getPlatformConfig(),
+      prisma.subscriptionPlan.findUnique({ where: { code: 'FREE' } }),
+    ]);
+    if (!tenant) throw new AppError(404, 'Business account not found.', 'NOT_FOUND');
+
+    if (tenant.trialUsed || tenant.trialStartsAt) {
+      throw new AppError(409, 'Your one-time 30-day free Gold trial has already been used for this account.', 'TRIAL_ALREADY_USED');
+    }
+    if (tenant.isTrialing) {
+      throw new AppError(409, 'A free trial is already active for this account.', 'TRIAL_ACTIVE');
+    }
+    if (tenant.subscriptionStatus === 'ACTIVE' && tenant.currentPlan && tenant.currentPlan.code !== 'FREE' && (!tenant.currentPeriodEnd || tenant.currentPeriodEnd > new Date())) {
+      throw new AppError(400, 'You already have an active paid subscription plan.', 'PAID_PLAN_ACTIVE');
+    }
+
+    const now = new Date();
+    const trialDays = freePlan?.trialDays && freePlan.trialDays > 0 ? freePlan.trialDays : platform.defaultTrialDays || 30;
+    const trialEndsAt = new Date(now.getTime() + trialDays * 86400 * 1000);
+    const grantPlan = await prisma.subscriptionPlan.findUnique({ where: { code: platform.trialGrantPlanCode || 'GOLD' } });
+
+    await prisma.$transaction(async (tx) => {
+      await tx.tenant.update({
+        where: { id: tenant.id },
+        data: {
+          currentPlanId: freePlan?.id ?? tenant.currentPlanId,
+          isTrialing: true,
+          trialUsed: true,
+          subscriptionStatus: 'TRIAL',
+          trialStartsAt: now,
+          trialEndsAt,
+        },
+      });
+      await tx.subscription.create({
+        data: {
+          tenantId: tenant.id,
+          planId: grantPlan?.id ?? freePlan?.id ?? tenant.currentPlanId!,
+          status: 'TRIAL',
+          isTrial: true,
+          startsAt: now,
+          endsAt: trialEndsAt,
+          source: 'USER_TRIAL_ACTIVATION',
+          notes: `User activated optional ${trialDays}-day Gold Premium trial.`,
+          createdById: req.auth!.userId,
+        },
+      });
+      await tx.subscriptionNotification.create({
+        data: {
+          tenantId: tenant.id,
+          type: 'TRIAL_STARTED',
+          channel: 'IN_APP',
+          title: `Your ${trialDays}-day Gold Premium trial is now active!`,
+          message: `All Gold features are unlocked until ${trialEndsAt.toLocaleDateString('en-IN')}. Your business data is always preserved when the trial ends.`,
+        },
+      });
+    });
+
+    await recordAudit({
+      req,
+      tenantId: tenant.id,
+      userId: req.auth!.userId,
+      action: 'TRIAL_ACTIVATED',
+      entityType: 'Tenant',
+      entityId: tenant.id,
+      after: { trialDays, trialEndsAt: trialEndsAt.toISOString() },
+    });
+
+    res.json({
+      success: true,
+      data: {
+        activated: true,
+        trialDays,
+        trialEndsAt: trialEndsAt.toISOString(),
+        entitlements: await getTenantEntitlements(tenant.id),
+      },
+    });
   })
 );
 

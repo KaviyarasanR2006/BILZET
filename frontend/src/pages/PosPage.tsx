@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Search,
@@ -20,11 +20,27 @@ import {
   Calculator,
   ScanBarcode,
   RefreshCw,
+  Camera,
+  CloudOff,
+  WifiOff,
+  FileText,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { previewCartTotals, type CartLine } from '../lib/billingCalc';
 import { cn, formatCurrency, generateIdempotencyKey, useDebouncedValue } from '../lib/utils';
+import {
+  cacheCustomers,
+  cacheProductsForBranch,
+  getCachedCustomers,
+  getCachedProductsForBranch,
+  removePendingBill,
+  savePendingBill,
+} from '../lib/offlineDb';
+import { useOnlineSync } from '../lib/offlineSync';
+const CameraScannerModal = lazy(() =>
+  import('../components/CameraScannerModal').then((m) => ({ default: m.CameraScannerModal }))
+);
 import type { CustomerItem, DiscountType, ProductItem } from '../types';
 import { Button, Badge, Card, Input, Select, Modal, Field } from '../components/ui';
 
@@ -57,12 +73,21 @@ export function PosPage() {
   const branchId = user?.activeBranchId || user?.branchId || '';
 
   const searchRef = useRef<HTMLInputElement>(null);
+  const inFlightCheckoutRef = useRef(false);
+
+  const { isOnline, pendingBills, pendingCount, syncing, refreshQueue, syncNow } = useOnlineSync((count) => {
+    toast(`Synced ${count} offline bill${count > 1 ? 's' : ''} cleanly!`, 'success');
+    queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+    queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+  });
 
   // Catalog filters
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 160);
   const [selectedCategory, setSelectedCategory] = useState<string>('');
   const [frequentOnly, setFrequentOnly] = useState<boolean>(false);
+  const [offlineProducts, setOfflineProducts] = useState<ProductItem[]>([]);
+  const [offlineCustomers, setOfflineCustomers] = useState<CustomerItem[]>([]);
 
   // Active Bill State
   const [idempotencyKey, setIdempotencyKey] = useState<string>(generateIdempotencyKey);
@@ -76,8 +101,16 @@ export function PosPage() {
   const [loyaltyRedeem, setLoyaltyRedeem] = useState<number>(0);
   const [heldBillId, setHeldBillId] = useState<string | null>(null);
   const [notes, setNotes] = useState('');
+  const [invoiceDesc, setInvoiceDesc] = useState('');
+  const [invoiceTerms, setInvoiceTerms] = useState(rules?.returnPolicy ?? '');
+  const [invoicePayInstr, setInvoicePayInstr] = useState(rules?.paymentInstructions ?? '');
+  const [invoiceFooter, setInvoiceFooter] = useState(rules?.invoiceFooter ?? '');
+  const [sendEmailOnSale, setSendEmailOnSale] = useState<boolean>(Boolean(rules?.autoEmailInvoice));
 
   // UI Modals
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [syncQueueOpen, setSyncQueueOpen] = useState(false);
+  const [offlineReceipt, setOfflineReceipt] = useState<any | null>(null);
   const [heldOpen, setHeldOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [counterOpen, setCounterOpen] = useState(false);
@@ -143,9 +176,30 @@ export function PosPage() {
     }
   }, [countersQuery.data, selectedCounterId]);
 
+  // Cache online products & customers into IndexedDB for offline billing
+  useEffect(() => {
+    if (productsQuery.data?.items?.length && branchId) {
+      cacheProductsForBranch(branchId, productsQuery.data.items);
+      setOfflineProducts(productsQuery.data.items);
+    } else if (branchId) {
+      getCachedProductsForBranch(branchId).then(setOfflineProducts);
+    }
+  }, [productsQuery.data, branchId]);
+
+  useEffect(() => {
+    if (customersQuery.data?.items?.length) {
+      cacheCustomers(customersQuery.data.items);
+      setOfflineCustomers(customersQuery.data.items);
+    } else {
+      getCachedCustomers().then(setOfflineCustomers);
+    }
+  }, [customersQuery.data]);
+
+  const effectiveCustomers = customersQuery.data?.items?.length ? customersQuery.data.items : offlineCustomers;
+
   const selectedCustomer = useMemo(
-    () => customersQuery.data?.items.find((c) => c.id === customerId) ?? null,
-    [customersQuery.data, customerId]
+    () => effectiveCustomers.find((c) => c.id === customerId) ?? null,
+    [effectiveCustomers, customerId]
   );
 
   // Sync cart unit prices when switching Retail <-> Wholesale
@@ -182,6 +236,12 @@ export function PosPage() {
     setIsInterState(false);
     setHeldBillId(null);
     setNotes('');
+    setInvoiceDesc('');
+    setInvoiceTerms(rules?.returnPolicy ?? '');
+    setInvoicePayInstr(rules?.paymentInstructions ?? '');
+    setInvoiceFooter(rules?.invoiceFooter ?? '');
+    setSendEmailOnSale(Boolean(rules?.autoEmailInvoice));
+    setOfflineReceipt(null);
     setIdempotencyKey(generateIdempotencyKey());
     setCheckoutOpen(false);
     setCompletedInvoice(null);
@@ -259,34 +319,66 @@ export function PosPage() {
     }
   };
 
+  const lookupAndAddBarcode = useCallback(
+    async (rawCode: string): Promise<{ matched: boolean; label: string }> => {
+      const q = rawCode.trim();
+      if (!q) return { matched: false, label: 'Empty barcode' };
+
+      // 1. Offline IndexedDB lookup if offline
+      if (!navigator.onLine) {
+        const cached = await getCachedProductsForBranch(branchId);
+        const found = cached.find(
+          (p) =>
+            p.barcode === q ||
+            p.sku.toLowerCase() === q.toLowerCase() ||
+            p.variants?.some((v) => v.barcode === q || v.sku.toLowerCase() === q.toLowerCase())
+        );
+        if (!found) {
+          toast(`Barcode "${q}" not found in offline cache.`, 'error');
+          return { matched: false, label: 'Not found in offline cache' };
+        }
+        const vMatch = found.variants?.find((v) => v.barcode === q || v.sku.toLowerCase() === q.toLowerCase());
+        addProductToCart(found, vMatch);
+        playBeep();
+        return { matched: true, label: `${vMatch ? `${found.name} (${vMatch.name})` : found.name} — ${formatCurrency(vMatch ? vMatch.sellingPrice : found.sellingPrice, sym)}` };
+      }
+
+      // 2. Online exact API lookup (USB or Camera scanner)
+      try {
+        const results = await api.get<Array<ProductItem & { exactMatch?: boolean }>>(
+          `/products/lookup?branchId=${branchId}&q=${encodeURIComponent(q)}`
+        );
+        if (!results.length) {
+          toast(`No product found for barcode "${q}".`, 'error');
+          return { matched: false, label: 'Product not found in inventory' };
+        }
+        const match = results[0];
+        const exactVar = match.variants?.find(
+          (v: any) => v.barcode === q || v.sku.toLowerCase() === q.toLowerCase()
+        );
+        addProductToCart(match, exactVar);
+        playBeep();
+        const dispName = exactVar ? `${match.name} (${exactVar.name})` : match.name;
+        const dispPrice = exactVar ? exactVar.sellingPrice : match.sellingPrice;
+        toast(`Added ${dispName}`, 'success');
+        return { matched: true, label: `${dispName} — ${formatCurrency(dispPrice, sym)}` };
+      } catch (err) {
+        const msg = err instanceof ApiError ? err.message : 'Barcode lookup failed';
+        toast(msg, 'error');
+        return { matched: false, label: msg };
+      }
+    },
+    [branchId, addProductToCart, sym, toast]
+  );
+
   const handleBarcodeEnter = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
     const q = search.trim();
     if (!q) return;
-    try {
-      const results = await api.get<Array<ProductItem & { exactMatch?: boolean }>>(
-        `/products/lookup?branchId=${branchId}&q=${encodeURIComponent(q)}`
-      );
-      if (!results.length) {
-        toast(`No product found for "${q}".`, 'error');
-        return;
-      }
-      const match = results[0];
-      const exactVar = match.variants?.find(
-        (v: any) => v.barcode === q || v.sku.toLowerCase() === q.toLowerCase()
-      );
-      if (exactVar) {
-        addProductToCart(match, exactVar);
-      } else {
-        addProductToCart(match);
-      }
-      playBeep();
-      setSearch('');
-      searchRef.current?.focus();
-    } catch (err) {
-      toast(err instanceof ApiError ? err.message : 'Barcode lookup failed', 'error');
-    }
+    await lookupAndAddBarcode(q);
+    setSearch('');
+    searchRef.current?.focus();
   };
 
   const openCheckoutModal = useCallback(() => {
@@ -386,6 +478,7 @@ export function PosPage() {
   const enabledPaymentMethods = (rules?.paymentMethods ?? []).filter((m) => m.enabled);
 
   const handleCompleteSale = async () => {
+    if (inFlightCheckoutRef.current) return;
     const validPayments = paymentRows
       .filter((r) => Number(r.amount) > 0)
       .map((r) => ({ method: r.method, amount: Number(r.amount), referenceNo: r.referenceNo }));
@@ -399,31 +492,82 @@ export function PosPage() {
       return;
     }
 
-    setSubmitting(true);
-    try {
-      const res = await api.post<{ invoice: any; idempotentReplay: boolean }>('/pos/checkout', {
+    const checkoutPayload = {
+      idempotencyKey,
+      branchId,
+      counterId: activeCounter?.id ?? null,
+      counterSessionId: openSession?.id ?? null,
+      customerId: customerId || null,
+      heldBillId,
+      saleType,
+      isInterState,
+      taxInclusive,
+      billDiscountType,
+      billDiscountValue,
+      loyaltyPointsToRedeem: loyaltyRedeem,
+      description: invoiceDesc,
+      notes,
+      termsAndConditions: invoiceTerms,
+      paymentInstructions: invoicePayInstr,
+      footerMessage: invoiceFooter,
+      sendEmailInvoice: sendEmailOnSale,
+      items: cart.map((l) => ({
+        productId: l.productId,
+        variantId: l.variantId ?? null,
+        quantity: l.quantity,
+        discountType: l.discountType,
+        discountValue: l.discountValue,
+        ...(can('pos.edit_price') ? { overrideUnitPrice: l.unitPrice } : {}),
+      })),
+      payments: validPayments,
+    };
+
+    // Offline-first fallback: store securely in IndexedDB & auto-sync when online
+    if (!navigator.onLine) {
+      const tempNo = `OFF-${Date.now().toString().slice(-6)}`;
+      const offlinePreview = {
+        tempInvoiceNumber: tempNo,
+        createdAt: new Date().toISOString(),
+        customerName: selectedCustomer?.name || 'Walk-in Customer',
+        items: cart.map((l) => ({
+          productName: l.productName,
+          qty: l.quantity,
+          unitPrice: l.unitPrice,
+          gstRate: l.gstRate,
+          lineTotal: totals.lineTotals[l.key]?.total ?? l.quantity * l.unitPrice,
+        })),
+        subtotal: totals.subtotal,
+        taxTotal: totals.taxTotal,
+        discountTotal: totals.itemDiscountTotal + totals.billDiscountAmount,
+        grandTotal: totals.grandTotal,
+        description: invoiceDesc,
+        notes,
+        termsAndConditions: invoiceTerms,
+        paymentInstructions: invoicePayInstr,
+        footerMessage: invoiceFooter,
+      };
+      await savePendingBill({
         idempotencyKey,
         branchId,
-        counterId: activeCounter?.id ?? null,
-        counterSessionId: openSession?.id ?? null,
-        customerId: customerId || null,
-        heldBillId,
-        saleType,
-        isInterState,
-        taxInclusive,
-        billDiscountType,
-        billDiscountValue,
-        loyaltyPointsToRedeem: loyaltyRedeem,
-        notes,
-        items: cart.map((l) => ({
-          productId: l.productId,
-          variantId: l.variantId ?? null,
-          quantity: l.quantity,
-          discountType: l.discountType,
-          discountValue: l.discountValue,
-        })),
-        payments: validPayments,
+        payload: checkoutPayload,
+        preview: offlinePreview,
+        syncStatus: 'PENDING',
+        createdAt: new Date().toISOString(),
       });
+      await refreshQueue();
+      setCheckoutOpen(false);
+      setOfflineReceipt(offlinePreview);
+      toast(`Saved offline (${tempNo}). Will sync automatically when back online.`, 'info');
+      return;
+    }
+
+    inFlightCheckoutRef.current = true;
+    setSubmitting(true);
+    try {
+      const res = await api.post<{ invoice: any; idempotentReplay: boolean; emailDelivery?: { status: string; recipient?: string } | null }>(
+        '/pos/checkout',
+        checkoutPayload
+      );
 
       setCheckoutOpen(false);
       setCompletedInvoice(res.invoice);
@@ -434,12 +578,15 @@ export function PosPage() {
       toast(
         res.idempotentReplay
           ? `Recovered existing invoice ${res.invoice.invoiceNumber} (duplicate prevented).`
-          : `Invoice ${res.invoice.invoiceNumber} completed!`,
+          : res.emailDelivery?.status === 'SENT'
+            ? `Invoice ${res.invoice.invoiceNumber} completed & emailed to ${res.emailDelivery.recipient}!`
+            : `Invoice ${res.invoice.invoiceNumber} completed!`,
         'success'
       );
     } catch (err) {
       toast(err instanceof ApiError ? err.message : 'Checkout failed.', 'error');
     } finally {
+      inFlightCheckoutRef.current = false;
       setSubmitting(false);
     }
   };
@@ -514,7 +661,19 @@ export function PosPage() {
   };
 
   const rootCategories = (metaQuery.data?.categories ?? []).filter((c) => !c.parentId);
-  const products = productsQuery.data?.items ?? [];
+  const products = useMemo(() => {
+    if (productsQuery.data?.items?.length) return productsQuery.data.items;
+    if (!isOnline || productsQuery.isError) {
+      const qLower = debouncedSearch.trim().toLowerCase();
+      return offlineProducts.filter((p) => {
+        if (selectedCategory && p.categoryId !== selectedCategory) return false;
+        if (frequentOnly && !p.isFrequentlySold) return false;
+        if (!qLower) return true;
+        return p.name.toLowerCase().includes(qLower) || p.sku.toLowerCase().includes(qLower) || (p.barcode || '').includes(qLower);
+      });
+    }
+    return [];
+  }, [productsQuery.data, productsQuery.isError, isOnline, offlineProducts, debouncedSearch, selectedCategory, frequentOnly]);
 
   return (
     <div className="h-[calc(100vh-4.75rem)] flex flex-col gap-2.5">
@@ -531,19 +690,45 @@ export function PosPage() {
           <kbd className="hidden sm:inline text-[10px] px-1.5 py-0.5 rounded bg-black/15">F1</kbd>
         </Button>
 
-        <div className="relative flex-1 min-w-[200px]">
-          <ScanBarcode className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            ref={searchRef}
-            autoFocus
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={handleBarcodeEnter}
-            placeholder={t('pos.searchPlaceholder')}
-            className="w-full h-11 pl-10 pr-9 rounded-[var(--app-radius)] border-2 border-primary/40 bg-surface-elevated text-sm text-ink placeholder:text-ink-muted focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none shadow-sm"
-          />
-          <Search className="w-4 h-4 text-ink-muted absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <div className="relative flex-1 min-w-[200px] flex items-center gap-1.5">
+          <div className="relative flex-1">
+            <ScanBarcode className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              ref={searchRef}
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={handleBarcodeEnter}
+              placeholder={t('pos.searchPlaceholder')}
+              className="w-full h-11 pl-10 pr-9 rounded-[var(--app-radius)] border-2 border-primary/40 bg-surface-elevated text-sm text-ink placeholder:text-ink-muted focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none shadow-sm"
+            />
+            <Search className="w-4 h-4 text-ink-muted absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+          <Button
+            type="button"
+            variant="primary"
+            size="md"
+            title="Scan Barcode with Camera"
+            aria-label="Open camera barcode scanner"
+            onClick={() => setScannerOpen(true)}
+            className="h-11 px-3 shrink-0 touch-target"
+          >
+            <Camera className="w-5 h-5" />
+            <span className="hidden md:inline text-xs font-bold">Scan</span>
+          </Button>
         </div>
+
+        {(pendingCount > 0 || !isOnline) && (
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={() => setSyncQueueOpen(true)}
+            className="h-11 touch-target border-amber-500/40"
+          >
+            {!isOnline ? <WifiOff className="w-4 h-4 text-rose-500" /> : <CloudOff className="w-4 h-4 text-amber-500" />}
+            <Badge tone={!isOnline ? 'red' : 'amber'}>{pendingCount}</Badge>
+          </Button>
+        )}
 
         {can('pos.hold') && (
           <Button variant="secondary" size="md" onClick={() => setHeldOpen(true)} className="h-11 touch-target">
@@ -625,7 +810,10 @@ export function PosPage() {
                 ))}
               </div>
             ) : !products.length ? (
-              <Card className="p-10 text-center text-sm text-ink-muted">No matching products found.</Card>
+              <Card className="p-10 text-center space-y-1 text-sm text-ink-muted">
+                <p className="font-semibold text-ink">No matching products found.</p>
+                <p className="text-xs">Add products in the Products module to start billing.</p>
+              </Card>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
                 {products.map((p) => {
@@ -647,6 +835,11 @@ export function PosPage() {
                           {outOfStock ? '0' : p.stockOnHand} {p.unit.code}
                         </Badge>
                       </div>
+                      {p.imageUrl && (
+                        <div className="h-14 w-full my-1 rounded-lg bg-white border border-borderc/60 flex items-center justify-center p-1 overflow-hidden">
+                          <img src={p.imageUrl} alt={p.name} className="max-h-full max-w-full object-contain" />
+                        </div>
+                      )}
                       <p className="text-sm font-semibold text-ink line-clamp-2 my-1.5 leading-snug">{p.name}</p>
                       <div className="flex items-baseline justify-between gap-1 pt-1 border-t border-borderc/60">
                         <span className="text-base font-extrabold text-primary tabular-nums">
@@ -680,7 +873,7 @@ export function PosPage() {
                 className="flex-1 h-9 py-1 text-xs"
               >
                 <option value="">{t('pos.walkInCustomer')}</option>
-                {(customersQuery.data?.items ?? []).map((c) => (
+                {(effectiveCustomers ?? []).map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} {c.phone ? `(${c.phone})` : ''} {c.loyaltyPoints > 0 ? `• ${c.loyaltyPoints} pts` : ''}
                   </option>
@@ -744,9 +937,29 @@ export function PosPage() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-ink leading-tight truncate">{line.productName}</p>
-                        <p className="text-[11px] text-ink-muted tabular-nums">
-                          {formatCurrency(line.unitPrice, sym)} / {line.unitCode} • GST {line.gstRate}%
-                        </p>
+                        <div className="flex items-center gap-1.5 text-[11px] text-ink-muted tabular-nums mt-0.5">
+                          {can('pos.edit_price') ? (
+                            <label className="inline-flex items-center gap-0.5">
+                              <span>{sym}</span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                aria-label={`Unit price for ${line.productName}`}
+                                value={line.unitPrice}
+                                onChange={(e) => {
+                                  const nextPrice = Math.max(0, Number(e.target.value) || 0);
+                                  setCart((prev) => prev.map((x) => (x.key === line.key ? { ...x, unitPrice: nextPrice } : x)));
+                                }}
+                                className="w-16 px-1 py-0.5 text-[11px] font-semibold text-ink rounded border border-borderc bg-surface-elevated outline-none focus:border-primary"
+                              />
+                              <span>/ {line.unitCode}</span>
+                            </label>
+                          ) : (
+                            <span>{formatCurrency(line.unitPrice, sym)} / {line.unitCode}</span>
+                          )}
+                          <span>• GST {line.gstRate}%</span>
+                        </div>
                       </div>
                       <div className="text-right shrink-0">
                         <p className="text-xs font-bold text-ink tabular-nums">{formatCurrency(lt?.total ?? 0, sym)}</p>
@@ -1055,9 +1268,41 @@ export function PosPage() {
             </div>
           </div>
 
-          <Field label="Bill Notes (Optional)">
-            <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Delivery note, PO ref..." />
-          </Field>
+          <details className="rounded-xl border border-borderc bg-surface-muted/35 p-3">
+            <summary className="text-xs font-bold text-ink cursor-pointer flex items-center gap-1.5">
+              <FileText className="w-3.5 h-3.5 text-primary" /> Edit Invoice Details (Description, Terms, Footer, Email)
+            </summary>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-3">
+              <Field label="Invoice Description">
+                <Input value={invoiceDesc} onChange={(e) => setInvoiceDesc(e.target.value)} placeholder="Order summary / project ref" />
+              </Field>
+              <Field label="Additional Notes">
+                <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Delivery note, PO ref..." />
+              </Field>
+              <Field label="Payment Instructions">
+                <Input value={invoicePayInstr} onChange={(e) => setInvoicePayInstr(e.target.value)} placeholder="UPI / Bank details" />
+              </Field>
+              <Field label="Footer Message">
+                <Input value={invoiceFooter} onChange={(e) => setInvoiceFooter(e.target.value)} placeholder="Thank you message" />
+              </Field>
+              <div className="sm:col-span-2">
+                <Field label="Terms & Conditions">
+                  <Input value={invoiceTerms} onChange={(e) => setInvoiceTerms(e.target.value)} placeholder="Return policy & terms" />
+                </Field>
+              </div>
+              {selectedCustomer?.email && (
+                <label className="sm:col-span-2 inline-flex items-center gap-2 text-xs font-semibold text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendEmailOnSale}
+                    onChange={(e) => setSendEmailOnSale(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  Automatically email PDF invoice to {selectedCustomer.email}
+                </label>
+              )}
+            </div>
+          </details>
 
           <Button
             variant="accent"
@@ -1182,6 +1427,95 @@ export function PosPage() {
                 {t('pos.openCounter')}
               </Button>
             </>
+          )}
+        </div>
+      </Modal>
+
+      {/* Camera Barcode Scanner Modal (lazy-loaded on click for fast POS startup) */}
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <CameraScannerModal
+            open={scannerOpen}
+            onClose={() => {
+              setScannerOpen(false);
+              setTimeout(() => searchRef.current?.focus(), 80);
+            }}
+            onDetected={lookupAndAddBarcode}
+          />
+        </Suspense>
+      )}
+
+      {/* Offline Invoice Preview Modal */}
+      <Modal open={!!offlineReceipt} onClose={resetBill} title="Offline Invoice Saved Locally" size="md">
+        {offlineReceipt && (
+          <div className="space-y-4 text-sm">
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 font-semibold">
+              Saved safely in IndexedDB. It will automatically synchronize and deduct live stock when connectivity returns.
+            </div>
+            <div className="p-4 rounded-xl border border-borderc bg-white text-slate-900 space-y-2 print:border-0">
+              <div className="flex justify-between font-bold">
+                <span>{activeConfig?.themeConfig.businessName || 'BILZET'}</span>
+                <span>{offlineReceipt.tempInvoiceNumber}</span>
+              </div>
+              <p className="text-xs text-slate-500">Customer: {offlineReceipt.customerName}</p>
+              <div className="divide-y text-xs border-y py-1">
+                {offlineReceipt.items.map((it: any, i: number) => (
+                  <div key={i} className="flex justify-between py-1">
+                    <span>{it.productName} × {it.qty}</span>
+                    <span className="font-bold">{formatCurrency(it.lineTotal, sym)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="flex justify-between text-base font-extrabold">
+                <span>Grand Total</span>
+                <span>{formatCurrency(offlineReceipt.grandTotal, sym)}</span>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <Button variant="secondary" className="flex-1" onClick={() => window.print()}>
+                <Printer className="w-4 h-4" /> Print Offline Copy
+              </Button>
+              <Button variant="primary" className="flex-1" onClick={resetBill}>
+                {t('pos.newBill')}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Pending Offline Sync Queue Modal */}
+      <Modal open={syncQueueOpen} onClose={() => setSyncQueueOpen(false)} title={`Offline Sync Queue (${pendingBills.length})`} size="md">
+        <div className="space-y-3">
+          <div className="flex justify-between items-center text-xs">
+            <span className="text-ink-muted">{isOnline ? 'Connected — ready to synchronize.' : 'Currently offline.'}</span>
+            <Button size="sm" variant="primary" loading={syncing} disabled={!isOnline || !pendingBills.length} onClick={syncNow}>
+              Sync Now
+            </Button>
+          </div>
+          {!pendingBills.length ? (
+            <p className="text-xs text-ink-muted text-center py-6">No pending offline transactions.</p>
+          ) : (
+            <div className="space-y-2 max-h-80 overflow-y-auto">
+              {pendingBills.map((b) => (
+                <div key={b.idempotencyKey} className="p-3 rounded-xl border border-borderc flex items-start justify-between gap-2 text-xs">
+                  <div>
+                    <p className="font-bold text-ink">{b.preview.tempInvoiceNumber} — {formatCurrency(b.preview.grandTotal, sym)}</p>
+                    <p className="text-ink-muted">{b.preview.customerName} • {b.preview.items.length} items</p>
+                    {b.errorMessage && <p className="text-rose-600 font-medium mt-1">{b.errorMessage}</p>}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Badge tone={b.syncStatus === 'CONFLICT' || b.syncStatus === 'FAILED' ? 'red' : 'amber'}>{b.syncStatus}</Badge>
+                    <button
+                      onClick={async () => { await removePendingBill(b.idempotencyKey); refreshQueue(); }}
+                      className="text-rose-500 p-1 hover:bg-rose-500/10 rounded"
+                      title="Discard offline bill"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </Modal>

@@ -22,7 +22,7 @@ export function InventoryPage() {
 
   // Adjustment modal
   const [adjustTarget, setAdjustTarget] = useState<any>(null);
-  const [adjType, setAdjType] = useState<'ADJUSTMENT_ADD' | 'ADJUSTMENT_SUB' | 'DAMAGED' | 'EXPIRED'>('ADJUSTMENT_ADD');
+  const [adjType, setAdjType] = useState<'ADJUSTMENT_ADD' | 'ADJUSTMENT_SUB' | 'OPENING' | 'RETURN_RESTORE' | 'DAMAGED' | 'EXPIRED'>('ADJUSTMENT_ADD');
   const [adjQty, setAdjQty] = useState('1');
   const [adjReason, setAdjReason] = useState('');
 
@@ -146,6 +146,24 @@ export function InventoryPage() {
 
       {tab === 'stock' && (
         <>
+          {summary && (summary.lowStockCount > 0 || summary.outOfStockCount > 0) && (
+            <div className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Stock alerts: {summary.outOfStockCount ?? 0} out-of-stock and {summary.lowStockCount ?? 0} low-stock item(s) need attention.
+                </span>
+              </div>
+              <div className="flex gap-1.5">
+                {(summary.outOfStockCount ?? 0) > 0 && (
+                  <Button size="sm" variant="danger" onClick={() => setFilter('out')}>View Out of Stock</Button>
+                )}
+                {summary.lowStockCount > 0 && (
+                  <Button size="sm" variant="secondary" onClick={() => setFilter('low')}>View Low Stock</Button>
+                )}
+              </div>
+            </div>
+          )}
           {summary && (
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <StatCard label="Tracked SKUs" value={summary.totalSkus} icon={<Warehouse className="w-5 h-5" />} tone="teal" />
@@ -374,8 +392,10 @@ export function InventoryPage() {
         <div className="space-y-3">
           <Field label="Adjustment Type">
             <Select value={adjType} onChange={(e) => setAdjType(e.target.value as any)}>
-              <option value="ADJUSTMENT_ADD">Add Stock (+)</option>
-              <option value="ADJUSTMENT_SUB">Deduct Stock (-)</option>
+              <option value="ADJUSTMENT_ADD">Stock In / Add (+)</option>
+              <option value="ADJUSTMENT_SUB">Stock Out / Deduct (-)</option>
+              <option value="OPENING">Opening Stock (+)</option>
+              <option value="RETURN_RESTORE">Returned Stock (+)</option>
               <option value="DAMAGED">Damaged Write-off (-)</option>
               <option value="EXPIRED">Expired Write-off (-)</option>
             </Select>

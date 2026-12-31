@@ -1,0 +1,17 @@
+{
+  "name": "BILZET POS & Billing",
+  "short_name": "BILZET",
+  "description": "Fast retail POS billing, barcode scanning, GST invoicing, inventory and business management.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b192c",
+  "theme_color": "#0d9488",
+  "icons": [
+    {
+      "src": "/bilzet-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

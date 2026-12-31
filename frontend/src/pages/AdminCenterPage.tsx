@@ -255,8 +255,15 @@ export function AdminCenterPage() {
             </Select>
           </Field>
           <div className="sm:col-span-2 lg:col-span-3 space-y-2">
-            <span className="text-xs font-medium text-ink-muted block">Brand Logo (PNG/JPG/WebP)</span>
-            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => e.target.files?.[0] && handleLogoUpload(e.target.files[0])} className="text-xs" />
+            <span className="text-xs font-medium text-ink-muted block">Brand Logo (PNG/JPG/WebP — auto-fit without cropping)</span>
+            <div className="flex flex-wrap items-center gap-4">
+              {draft.themeConfig.logoUrl && (
+                <div className="h-20 w-44 rounded-xl bg-white border border-borderc p-2 flex items-center justify-center overflow-hidden">
+                  <img src={draft.themeConfig.logoUrl} alt="Brand logo" className="max-h-full max-w-full object-contain" />
+                </div>
+              )}
+              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => e.target.files?.[0] && handleLogoUpload(e.target.files[0])} className="text-xs" />
+            </div>
           </div>
         </Card>
       )}
@@ -356,7 +363,9 @@ export function AdminCenterPage() {
             <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={draft.billingRules.allowNegativeStock} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, allowNegativeStock: e.target.checked } })} className="accent-primary" /> Allow Negative Stock</label>
             <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={draft.billingRules.enableInterStateGst} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, enableInterStateGst: e.target.checked } })} className="accent-primary" /> Enable Inter-State IGST</label>
             <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={draft.billingRules.requireCounterSession} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, requireCounterSession: e.target.checked } })} className="accent-primary" /> Require Open Counter Session</label>
+            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={Boolean(draft.billingRules.autoEmailInvoice)} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, autoEmailInvoice: e.target.checked } })} className="accent-primary" /> Auto-Email Invoice PDF to Customer</label>
           </div>
+          <div className="sm:col-span-2 lg:col-span-3"><Field label="Default Payment Instructions (Bank / UPI / QR note)"><Input value={draft.billingRules.paymentInstructions ?? ''} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, paymentInstructions: e.target.value } })} placeholder="UPI: bilzet@upi | Bank A/C ..." /></Field></div>
           <div className="sm:col-span-2 lg:col-span-3"><Field label="Return Policy"><Input value={draft.billingRules.returnPolicy} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, returnPolicy: e.target.value } })} /></Field></div>
           <div className="sm:col-span-2 lg:col-span-3"><Field label="Invoice Footer"><Input value={draft.billingRules.invoiceFooter} onChange={(e) => setDraft({ ...draft, billingRules: { ...draft.billingRules, invoiceFooter: e.target.value } })} /></Field></div>
         </Card>

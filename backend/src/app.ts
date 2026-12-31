@@ -18,6 +18,10 @@ import { returnsRouter } from './routes/returns.js';
 import { reportsRouter } from './routes/reports.js';
 import { subscriptionsRouter } from './routes/subscriptions.js';
 import { saasAdminRouter } from './routes/saasAdmin.js';
+import { shopRouter } from './routes/shop.js';
+import { whatsappRouter } from './routes/whatsapp.js';
+import { dealersRouter } from './routes/dealers.js';
+import { syncRouter } from './routes/sync.js';
 
 export function createApp() {
   const app = express();
@@ -96,6 +100,10 @@ export function createApp() {
   app.use('/api/v1/reports', reportsRouter);
   app.use('/api/v1/subscriptions', subscriptionsRouter);
   app.use('/api/v1/saas-admin', saasAdminRouter);
+  app.use('/api/v1/shop', shopRouter);
+  app.use('/api/v1/whatsapp', whatsappRouter);
+  app.use('/api/v1/dealers', dealersRouter);
+  app.use('/api/v1/sync', syncRouter);
 
   app.use((_req, res) => {
     res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'API endpoint not found.' } });

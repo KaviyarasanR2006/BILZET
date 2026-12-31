@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "@tanstack/react-query": "^5.67.2",
+    "@zxing/browser": "^0.2.1",
+    "@zxing/library": "^0.23.0",
     "decimal.js": "^10.5.0",
     "jsbarcode": "^3.11.6",
     "lucide-react": "^0.479.0",

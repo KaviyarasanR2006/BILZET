@@ -43,6 +43,8 @@ export interface AppConfigPayload {
     businessName: string;
     tagline: string;
     logoUrl: string;
+    signatureUrl?: string;
+    sealUrl?: string;
     mode: 'light' | 'dark';
     primaryColor: string;
     accentColor: string;
@@ -65,11 +67,14 @@ export interface AppConfigPayload {
     paymentMethods: PaymentMethodConfig[];
     returnPolicy: string;
     invoiceFooter: string;
+    paymentInstructions?: string;
+    autoEmailInvoice?: boolean;
     enableInterStateGst: boolean;
     requireCounterSession: boolean;
   };
   invoiceTemplate: {
     defaultFormat: 'THERMAL_80' | 'THERMAL_58' | 'A4';
+    templateStyle?: 'CLASSIC' | 'MODERN' | 'COMPACT';
     headerTitle: string;
     showLogo: boolean;
     showGstin: boolean;
@@ -161,9 +166,11 @@ export const DEFAULT_APP_CONFIG: AppConfigPayload = {
     { id: 'admin', labelKey: 'nav.admin', path: '/admin', icon: 'Sliders', module: 'admin', permission: 'admin.config', visible: true, order: 11 },
   ],
   themeConfig: {
-    businessName: 'RetailPOS Enterprise',
+    businessName: 'BILZET',
     tagline: 'Smart Retail Billing & Inventory Suite',
     logoUrl: '',
+    signatureUrl: '',
+    sealUrl: '',
     mode: 'light',
     primaryColor: '#0F766E',
     accentColor: '#F59E0B',
@@ -192,11 +199,14 @@ export const DEFAULT_APP_CONFIG: AppConfigPayload = {
     ],
     returnPolicy: 'Goods once sold can be exchanged or returned within 14 days with original invoice in undamaged condition.',
     invoiceFooter: 'Thank you for shopping with us! Visit again.',
+    paymentInstructions: '',
+    autoEmailInvoice: false,
     enableInterStateGst: true,
     requireCounterSession: false,
   },
   invoiceTemplate: {
     defaultFormat: 'THERMAL_80',
+    templateStyle: 'CLASSIC',
     headerTitle: 'TAX INVOICE',
     showLogo: true,
     showGstin: true,
@@ -233,7 +243,7 @@ export const DEFAULT_APP_CONFIG: AppConfigPayload = {
 export const DEFAULT_TRANSLATIONS: Record<'en' | 'ta', Array<{ key: string; namespace: string; value: string }>> = {
   en: [
     // App & Auth
-    { key: 'app.title', namespace: 'common', value: 'RetailPOS Enterprise' },
+    { key: 'app.title', namespace: 'common', value: 'BILZET' },
     { key: 'app.subtitle', namespace: 'common', value: 'Point of Sale, Billing & Inventory Management' },
     { key: 'auth.loginTitle', namespace: 'auth', value: 'Sign in with Email OTP' },
     { key: 'auth.loginSubtitle', namespace: 'auth', value: 'Enter your registered work email to receive a one-time verification code.' },

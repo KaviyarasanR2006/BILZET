@@ -3,14 +3,14 @@ import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { asyncHandler, AppError } from '../lib/errors.js';
-import { requireAuth, requireFeature, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requireFeature, requirePermission, requireTenantDataAccess } from '../middleware/auth.js';
 import { resolveBranchId, resolveOptionalBranchFilter } from '../lib/branch.js';
 import { applyAtomicStockChange } from '../lib/inventory.js';
 import { nextDocumentNumber } from '../lib/sequence.js';
 import { recordAudit } from '../lib/audit.js';
 
 export const inventoryRouter = Router();
-inventoryRouter.use(requireAuth);
+inventoryRouter.use(requireAuth, requireTenantDataAccess);
 
 // ---- Branch Stock Overview & Valuation ----
 inventoryRouter.get(
@@ -158,25 +158,27 @@ inventoryRouter.get(
   })
 );
 
-// ---- Manual Stock Adjustment / Damaged / Expired ----
+// ---- Stock In / Stock Out / Adjustment / Damaged / Returned / Opening ----
 inventoryRouter.post(
   '/adjust',
   requirePermission('inventory.adjust'),
-  requireFeature('advanced_inventory'),
   asyncHandler(async (req, res) => {
     const schema = z.object({
       branchId: z.string().optional(),
       productId: z.string().min(1),
       variantId: z.string().optional().nullable(),
       batchId: z.string().optional().nullable(),
-      type: z.enum(['ADJUSTMENT_ADD', 'ADJUSTMENT_SUB', 'DAMAGED', 'EXPIRED']),
+      type: z.enum(['OPENING', 'ADJUSTMENT_ADD', 'ADJUSTMENT_SUB', 'DAMAGED', 'EXPIRED', 'RETURN_RESTORE']),
       quantity: z.coerce.number().positive(),
       unitCost: z.coerce.number().min(0).optional(),
-      reason: z.string().trim().min(3, 'Reason is required for stock adjustments.').max(300),
+      reason: z.string().trim().min(2, 'Reason is required for stock movements.').max(300),
     });
     const parsed = schema.parse(req.body);
     const branchId = resolveBranchId(req, parsed.branchId);
-    const qtyDelta = parsed.type === 'ADJUSTMENT_ADD' ? parsed.quantity : -parsed.quantity;
+    const prod = await prisma.product.findFirst({ where: { id: parsed.productId, tenantId: req.auth!.tenantId } });
+    if (!prod) throw new AppError(404, 'Product not found in your shop.', 'NOT_FOUND');
+    const isAdd = ['OPENING', 'ADJUSTMENT_ADD', 'RETURN_RESTORE'].includes(parsed.type);
+    const qtyDelta = isAdd ? parsed.quantity : -parsed.quantity;
 
     const result = await prisma.$transaction((tx) =>
       applyAtomicStockChange({
@@ -268,7 +270,7 @@ inventoryRouter.get(
     const hasAll = req.auth!.roleKey === 'SUPER_ADMIN' || req.auth!.permissions.has('admin.all_branches');
     const bid = req.auth!.branchId;
     const transfers = await prisma.stockTransfer.findMany({
-      where: hasAll ? {} : { OR: [{ fromBranchId: bid ?? '' }, { toBranchId: bid ?? '' }] },
+      where: hasAll ? { fromBranch: { tenantId: req.auth!.tenantId } } : { OR: [{ fromBranchId: bid ?? '' }, { toBranchId: bid ?? '' }] },
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: {

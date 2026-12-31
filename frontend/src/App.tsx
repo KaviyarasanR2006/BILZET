@@ -16,9 +16,12 @@ const CustomersPage = lazy(() => import('./pages/CustomersPage').then((m) => ({ 
 const SuppliersPage = lazy(() => import('./pages/SuppliersPage').then((m) => ({ default: m.SuppliersPage })));
 const ReturnsPage = lazy(() => import('./pages/ReturnsPage').then((m) => ({ default: m.ReturnsPage })));
 const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const GstReportsPage = lazy(() => import('./pages/GstReportsPage').then((m) => ({ default: m.GstReportsPage })));
+const ShopSettingsPage = lazy(() => import('./pages/ShopSettingsPage').then((m) => ({ default: m.ShopSettingsPage })));
 const AdminCenterPage = lazy(() => import('./pages/AdminCenterPage').then((m) => ({ default: m.AdminCenterPage })));
 const SubscriptionPage = lazy(() => import('./pages/SubscriptionPage').then((m) => ({ default: m.SubscriptionPage })));
 const SaasAdminPage = lazy(() => import('./pages/SaasAdminPage').then((m) => ({ default: m.SaasAdminPage })));
+const DealerPortalPage = lazy(() => import('./pages/DealerPortalPage').then((m) => ({ default: m.DealerPortalPage })));
 
 function Guarded({ module, permission, platformOnly, children }: { module: string; permission?: string; platformOnly?: boolean; children: React.ReactNode }) {
   const { can, isModuleEnabled, isPlatformAdmin } = useApp();
@@ -50,12 +53,13 @@ function Guarded({ module, permission, platformOnly, children }: { module: strin
 }
 
 export function App() {
-  const { loading, user, toasts, dismissToast } = useApp();
+  const { loading, user, isPlatformAdmin, toasts, dismissToast } = useApp();
+  const isDealer = user?.roleKey === 'DEALER';
 
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-surface saas-canvas">
-        <LoadingSpinner label="Launching RetailPOS Enterprise..." />
+        <LoadingSpinner label="Launching BILZET..." />
       </div>
     );
   }
@@ -67,7 +71,8 @@ export function App() {
       ) : (
         <Layout>
           <Routes>
-            <Route path="/" element={<Guarded module="dashboard" permission="dashboard.view"><DashboardPage /></Guarded>} />
+            <Route path="/" element={isPlatformAdmin ? <Navigate to="/saas-admin" replace /> : isDealer ? <Navigate to="/dealer" replace /> : <Guarded module="dashboard" permission="dashboard.view"><DashboardPage /></Guarded>} />
+            <Route path="/dealer" element={<Suspense fallback={<LoadingSpinner />}><DealerPortalPage /></Suspense>} />
             <Route path="/pos" element={<Guarded module="pos" permission="pos.access"><PosPage /></Guarded>} />
             <Route path="/invoices" element={<Guarded module="invoices" permission="invoices.view"><InvoicesPage /></Guarded>} />
             <Route path="/products" element={<Guarded module="products" permission="products.view"><ProductsPage /></Guarded>} />
@@ -77,6 +82,8 @@ export function App() {
             <Route path="/suppliers" element={<Guarded module="suppliers" permission="suppliers.view"><SuppliersPage /></Guarded>} />
             <Route path="/returns" element={<Guarded module="returns" permission="returns.view"><ReturnsPage /></Guarded>} />
             <Route path="/reports" element={<Guarded module="reports" permission="reports.sales"><ReportsPage /></Guarded>} />
+            <Route path="/gst-reports" element={<Guarded module="reports" permission="reports.tax"><GstReportsPage /></Guarded>} />
+            <Route path="/settings" element={<Guarded module="dashboard" permission="shop.settings"><ShopSettingsPage /></Guarded>} />
             <Route path="/subscription" element={<Guarded module="subscription"><SubscriptionPage /></Guarded>} />
             <Route path="/admin" element={<Guarded module="admin" permission="admin.config"><AdminCenterPage /></Guarded>} />
             <Route path="/saas-admin" element={<Guarded module="saas" platformOnly><SaasAdminPage /></Guarded>} />

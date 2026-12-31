@@ -1,16 +1,21 @@
 import { Router } from 'express';
 import { Decimal } from 'decimal.js';
+import multer from 'multer';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { prisma } from '../lib/prisma.js';
 import { asyncHandler, AppError } from '../lib/errors.js';
-import { requireAuth, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requirePermission, requireTenantDataAccess } from '../middleware/auth.js';
 import { resolveBranchId, resolveOptionalBranchFilter } from '../lib/branch.js';
 import { applyAtomicStockChange } from '../lib/inventory.js';
 import { nextDocumentNumber } from '../lib/sequence.js';
 import { recordAudit } from '../lib/audit.js';
 
 export const partiesRouter = Router();
-partiesRouter.use(requireAuth);
+partiesRouter.use(requireAuth, requireTenantDataAccess);
 
 // ============================================================================
 // CUSTOMERS & GROUPS
@@ -19,8 +24,8 @@ partiesRouter.use(requireAuth);
 partiesRouter.get(
   '/customer-groups',
   requirePermission('customers.view'),
-  asyncHandler(async (_req, res) => {
-    const groups = await prisma.customerGroup.findMany({ orderBy: { name: 'asc' }, include: { _count: { select: { customers: true } } } });
+  asyncHandler(async (req, res) => {
+    const groups = await prisma.customerGroup.findMany({ where: { tenantId: req.auth!.tenantId! }, orderBy: { name: 'asc' }, include: { _count: { select: { customers: true } } } });
     res.json({ success: true, data: groups });
   })
 );
@@ -34,7 +39,7 @@ partiesRouter.post(
       discountPct: z.coerce.number().min(0).max(50).default(0),
       description: z.string().max(200).default(''),
     }).parse(req.body);
-    const group = await prisma.customerGroup.create({ data: parsed });
+    const group = await prisma.customerGroup.create({ data: { ...parsed, tenantId: req.auth!.tenantId! } });
     res.status(201).json({ success: true, data: group });
   })
 );
@@ -48,6 +53,7 @@ partiesRouter.get(
     const limit = Math.min(100, Number(req.query.limit) || 30);
 
     const where = {
+      tenantId: req.auth!.tenantId!,
       isActive: true,
       ...(q
         ? {
@@ -93,8 +99,8 @@ partiesRouter.get(
   '/customers/:id/history',
   requirePermission('customers.view'),
   asyncHandler(async (req, res) => {
-    const customer = await prisma.customer.findUnique({
-      where: { id: req.params.id },
+    const customer = await prisma.customer.findFirst({
+      where: { id: req.params.id, tenantId: req.auth!.tenantId! },
       include: {
         group: true,
         invoices: {
@@ -124,6 +130,7 @@ const CustomerSchema = z.object({
   gstin: z.string().trim().max(20).default(''),
   address: z.string().max(400).default(''),
   stateCode: z.string().trim().max(4).default('33'),
+  whatsappOptIn: z.boolean().optional().default(true),
   groupId: z.string().optional().nullable(),
 });
 
@@ -132,10 +139,10 @@ partiesRouter.post(
   requirePermission('customers.manage'),
   asyncHandler(async (req, res) => {
     const data = CustomerSchema.parse(req.body);
-    const count = await prisma.customer.count();
+    const count = await prisma.customer.count({ where: { tenantId: req.auth!.tenantId! } });
     const code = `CUS-${String(count + 1).padStart(4, '0')}`;
     const customer = await prisma.customer.create({
-      data: { ...data, code, groupId: data.groupId || null },
+      data: { ...data, tenantId: req.auth!.tenantId!, code, groupId: data.groupId || null },
       include: { group: true },
     });
     res.status(201).json({ success: true, data: customer });
@@ -147,10 +154,67 @@ partiesRouter.put(
   requirePermission('customers.manage'),
   asyncHandler(async (req, res) => {
     const data = CustomerSchema.partial().parse(req.body);
+    const existing = await prisma.customer.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!existing) throw new AppError(404, 'Customer not found.', 'NOT_FOUND');
     const updated = await prisma.customer.update({
-      where: { id: req.params.id },
+      where: { id: existing.id },
       data: { ...data, groupId: data.groupId === '' ? null : data.groupId },
       include: { group: true },
+    });
+    res.json({ success: true, data: updated });
+  })
+);
+
+const ALLOWED_CUST_LOGO_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const uploadCustomerLogo = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      if (!fs.existsSync(env.UPLOAD_ABS_DIR)) fs.mkdirSync(env.UPLOAD_ABS_DIR, { recursive: true });
+      cb(null, env.UPLOAD_ABS_DIR);
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, `cust-${crypto.randomUUID()}${ALLOWED_CUST_LOGO_EXT.has(ext) ? ext : '.png'}`);
+    },
+  }),
+  limits: { fileSize: env.MAX_UPLOAD_BYTES },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype) || !ALLOWED_CUST_LOGO_EXT.has(ext)) {
+      cb(new AppError(400, 'Only PNG, JPG, or WebP logo images are allowed.', 'INVALID_FILE_TYPE'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+partiesRouter.post(
+  '/customers/:id/logo',
+  requirePermission('customers.manage'),
+  uploadCustomerLogo.single('file'),
+  asyncHandler(async (req, res) => {
+    if (!req.file) throw new AppError(400, 'Please select a logo image.', 'FILE_REQUIRED');
+    const existing = await prisma.customer.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!existing) throw new AppError(404, 'Customer not found.', 'NOT_FOUND');
+    const logoUrl = `/uploads/${req.file.filename}`;
+    const updated = await prisma.customer.update({
+      where: { id: existing.id },
+      data: { logoUrl },
+      include: { group: true },
+    });
+    res.json({ success: true, data: { logoUrl, customer: updated } });
+  })
+);
+
+partiesRouter.delete(
+  '/customers/:id/logo',
+  requirePermission('customers.manage'),
+  asyncHandler(async (req, res) => {
+    const existing = await prisma.customer.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!existing) throw new AppError(404, 'Customer not found.', 'NOT_FOUND');
+    const updated = await prisma.customer.update({
+      where: { id: existing.id },
+      data: { logoUrl: null },
     });
     res.json({ success: true, data: updated });
   })
@@ -167,6 +231,7 @@ partiesRouter.get(
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const suppliers = await prisma.supplier.findMany({
       where: {
+        tenantId: req.auth!.tenantId!,
         isActive: true,
         ...(q
           ? {
@@ -204,9 +269,9 @@ partiesRouter.post(
   requirePermission('suppliers.manage'),
   asyncHandler(async (req, res) => {
     const data = SupplierSchema.parse(req.body);
-    const count = await prisma.supplier.count();
+    const count = await prisma.supplier.count({ where: { tenantId: req.auth!.tenantId! } });
     const code = `SUP-${String(count + 1).padStart(4, '0')}`;
-    const supplier = await prisma.supplier.create({ data: { ...data, code } });
+    const supplier = await prisma.supplier.create({ data: { ...data, tenantId: req.auth!.tenantId!, code } });
     res.status(201).json({ success: true, data: supplier });
   })
 );
@@ -216,7 +281,9 @@ partiesRouter.put(
   requirePermission('suppliers.manage'),
   asyncHandler(async (req, res) => {
     const data = SupplierSchema.partial().parse(req.body);
-    const updated = await prisma.supplier.update({ where: { id: req.params.id }, data });
+    const existing = await prisma.supplier.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!existing) throw new AppError(404, 'Supplier not found.', 'NOT_FOUND');
+    const updated = await prisma.supplier.update({ where: { id: existing.id }, data });
     res.json({ success: true, data: updated });
   })
 );
@@ -234,12 +301,14 @@ partiesRouter.post(
       notes: z.string().max(300).default(''),
     }).parse(req.body);
     const branchId = resolveBranchId(req, parsed.branchId);
+    const supplier = await prisma.supplier.findFirst({ where: { id: req.params.id, tenantId: req.auth!.tenantId! } });
+    if (!supplier) throw new AppError(404, 'Supplier not found.', 'NOT_FOUND');
 
     const payment = await prisma.$transaction(async (tx) => {
       const rec = await tx.supplierPayment.create({
         data: {
           branchId,
-          supplierId: req.params.id,
+          supplierId: supplier.id,
           goodsReceiptId: parsed.goodsReceiptId || null,
           amount: parsed.amount,
           method: parsed.method,
@@ -249,11 +318,11 @@ partiesRouter.post(
         },
       });
       await tx.supplier.update({
-        where: { id: req.params.id },
+        where: { id: supplier.id },
         data: { outstandingBalance: { decrement: parsed.amount } },
       });
       if (parsed.goodsReceiptId) {
-        const grn = await tx.goodsReceipt.findUnique({ where: { id: parsed.goodsReceiptId } });
+        const grn = await tx.goodsReceipt.findFirst({ where: { id: parsed.goodsReceiptId, branchId } });
         if (grn) {
           const nextPaid = new Decimal(grn.amountPaid).add(parsed.amount);
           const status = nextPaid.gte(new Decimal(grn.grandTotal)) ? 'PAID' : 'PARTIAL';
@@ -320,6 +389,11 @@ partiesRouter.post(
     const branchId = resolveBranchId(req, parsed.branchId);
     const branch = await prisma.branch.findUnique({ where: { id: branchId } });
     if (!branch) throw new AppError(404, 'Branch not found.', 'NOT_FOUND');
+    const supplier = await prisma.supplier.findFirst({ where: { id: parsed.supplierId, tenantId: req.auth!.tenantId! } });
+    if (!supplier) throw new AppError(404, 'Supplier not found.', 'NOT_FOUND');
+    const poProductIds = Array.from(new Set(parsed.items.map((i) => i.productId)));
+    const poProductCount = await prisma.product.count({ where: { id: { in: poProductIds }, tenantId: req.auth!.tenantId! } });
+    if (poProductCount !== poProductIds.length) throw new AppError(400, 'One or more selected products do not belong to your business.', 'INVALID_PRODUCT');
 
     let subtotal = new Decimal(0);
     let taxTotal = new Decimal(0);
@@ -402,6 +476,11 @@ partiesRouter.post(
     const branchId = resolveBranchId(req, parsed.branchId);
     const branch = await prisma.branch.findUnique({ where: { id: branchId } });
     if (!branch) throw new AppError(404, 'Branch not found.', 'NOT_FOUND');
+    const grnSupplier = await prisma.supplier.findFirst({ where: { id: parsed.supplierId, tenantId: req.auth!.tenantId! } });
+    if (!grnSupplier) throw new AppError(404, 'Supplier not found.', 'NOT_FOUND');
+    const grnProductIds = Array.from(new Set(parsed.items.map((i) => i.productId)));
+    const grnProductCount = await prisma.product.count({ where: { id: { in: grnProductIds }, tenantId: req.auth!.tenantId! } });
+    if (grnProductCount !== grnProductIds.length) throw new AppError(400, 'One or more selected products do not belong to your business.', 'INVALID_PRODUCT');
 
     const grn = await prisma.$transaction(async (tx) => {
       const grnNumber = await nextDocumentNumber(tx, branchId, branch.code, 'GRN');

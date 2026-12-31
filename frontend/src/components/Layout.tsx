@@ -24,13 +24,18 @@ import {
   PlusCircle,
   Eye,
   Bell,
-  Sparkles,
-  AlertTriangle,
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  FileSpreadsheet,
+  Settings,
+  Lock,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { api } from '../lib/api';
-import { cn, formatDate } from '../lib/utils';
-import { Button, Badge } from './ui';
+import { api, ApiError } from '../lib/api';
+import { useOnlineSync } from '../lib/offlineSync';
+import { cn } from '../lib/utils';
+import { Button, Badge, Modal, Field, Input } from './ui';
 
 interface NavEntry {
   id: string;
@@ -62,32 +67,73 @@ export function Layout({ children }: { children: React.ReactNode }) {
     t,
     can,
     isModuleEnabled,
+    toast,
   } = useApp();
 
+  const { isOnline, pendingCount, syncing, syncNow } = useOnlineSync();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwErr, setPwErr] = useState('');
   const navigate = useNavigate();
   const location = useLocation();
+
+  const submitForcedPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwErr('');
+    if (newPw.length < 8) {
+      setPwErr('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setPwErr('Passwords do not match.');
+      return;
+    }
+    setPwSaving(true);
+    try {
+      await api.post('/auth/change-password', { currentPassword: curPw, newPassword: newPw });
+      setCurPw('');
+      setNewPw('');
+      setConfirmPw('');
+      await refreshSession();
+      toast('Password updated securely!', 'success');
+    } catch (err) {
+      setPwErr(err instanceof ApiError ? err.message : 'Unable to update password.');
+    } finally {
+      setPwSaving(false);
+    }
+  };
 
   const isPosRoute = location.pathname === '/pos';
   const canAllBranches = can('admin.all_branches');
   const activeBranch = branches.find((b) => b.id === user?.activeBranchId);
 
-  const navEntries: NavEntry[] = [
-    { id: 'dashboard', label: t('nav.dashboard'), path: '/', icon: LayoutDashboard, module: 'dashboard', permission: 'dashboard.view', group: 'Operations' },
-    { id: 'pos', label: t('nav.pos'), path: '/pos', icon: ShoppingCart, module: 'pos', permission: 'pos.access', group: 'Operations' },
-    { id: 'invoices', label: t('nav.invoices'), path: '/invoices', icon: Receipt, module: 'invoices', permission: 'invoices.view', group: 'Operations' },
-    { id: 'returns', label: t('nav.returns'), path: '/returns', icon: RotateCcw, module: 'returns', permission: 'returns.view', group: 'Operations' },
-    { id: 'products', label: t('nav.products'), path: '/products', icon: Package, module: 'products', permission: 'products.view', group: 'Catalog & Stock' },
-    { id: 'inventory', label: t('nav.inventory'), path: '/inventory', icon: Warehouse, module: 'inventory', permission: 'inventory.view', group: 'Catalog & Stock' },
-    { id: 'purchases', label: t('nav.purchases'), path: '/purchases', icon: ClipboardList, module: 'purchases', permission: 'purchases.view', group: 'Catalog & Stock' },
-    { id: 'customers', label: t('nav.customers'), path: '/customers', icon: Users, module: 'customers', permission: 'customers.view', group: 'Parties' },
-    { id: 'suppliers', label: t('nav.suppliers'), path: '/suppliers', icon: Truck, module: 'suppliers', permission: 'suppliers.view', group: 'Parties' },
-    { id: 'reports', label: t('nav.reports'), path: '/reports', icon: BarChart3, module: 'reports', permission: 'reports.sales', group: 'Insights' },
-    { id: 'subscription', label: 'Subscription & Plans', path: '/subscription', icon: Crown, module: 'subscription', group: 'Account' },
-    { id: 'admin', label: t('nav.admin'), path: '/admin', icon: Sliders, module: 'admin', permission: 'admin.config', group: 'Account' },
-    { id: 'saas', label: 'SaaS Admin Portal', path: '/saas-admin', icon: Shield, module: 'saas', platformOnly: true, group: 'Platform' },
-  ];
+  const isDealer = user?.roleKey === 'DEALER';
+  const navEntries: NavEntry[] = isDealer
+    ? [{ id: 'dealer', label: 'Dealer Portal', path: '/dealer', icon: Building2, module: 'dashboard', group: 'Platform' }]
+    : isPlatformAdmin
+      ? [
+          { id: 'saas', label: 'SaaS Admin Portal', path: '/saas-admin', icon: Shield, module: 'saas', platformOnly: true, group: 'Platform' },
+          { id: 'admin', label: t('nav.admin'), path: '/admin', icon: Sliders, module: 'admin', permission: 'admin.config', group: 'Platform' },
+        ]
+      : [
+          { id: 'dashboard', label: t('nav.dashboard'), path: '/', icon: LayoutDashboard, module: 'dashboard', permission: 'dashboard.view', group: 'Operations' },
+          { id: 'pos', label: t('nav.pos'), path: '/pos', icon: ShoppingCart, module: 'pos', permission: 'pos.access', group: 'Operations' },
+          { id: 'invoices', label: t('nav.invoices'), path: '/invoices', icon: Receipt, module: 'invoices', permission: 'invoices.view', group: 'Operations' },
+          { id: 'returns', label: t('nav.returns'), path: '/returns', icon: RotateCcw, module: 'returns', permission: 'returns.view', group: 'Operations' },
+          { id: 'products', label: t('nav.products'), path: '/products', icon: Package, module: 'products', permission: 'products.view', group: 'Catalog & Stock' },
+          { id: 'inventory', label: t('nav.inventory'), path: '/inventory', icon: Warehouse, module: 'inventory', permission: 'inventory.view', group: 'Catalog & Stock' },
+          { id: 'purchases', label: t('nav.purchases'), path: '/purchases', icon: ClipboardList, module: 'purchases', permission: 'purchases.view', group: 'Catalog & Stock' },
+          { id: 'customers', label: t('nav.customers'), path: '/customers', icon: Users, module: 'customers', permission: 'customers.view', group: 'Parties' },
+          { id: 'suppliers', label: t('nav.suppliers'), path: '/suppliers', icon: Truck, module: 'suppliers', permission: 'suppliers.view', group: 'Parties' },
+          { id: 'reports', label: t('nav.reports'), path: '/reports', icon: BarChart3, module: 'reports', permission: 'reports.sales', group: 'Insights' },
+          { id: 'gst-reports', label: 'GST Reports', path: '/gst-reports', icon: FileSpreadsheet, module: 'reports', permission: 'reports.tax', group: 'Insights' },
+          { id: 'settings', label: 'Shop & Invoice Settings', path: '/settings', icon: Settings, module: 'dashboard', permission: 'shop.settings', group: 'Account' },
+          { id: 'subscription', label: 'Subscription & Plans', path: '/subscription', icon: Crown, module: 'subscription', group: 'Account' },
+        ];
 
   const visibleEntries = navEntries.filter((e) => {
     if (e.platformOnly) return isPlatformAdmin;
@@ -108,11 +154,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
       {/* Brand Header */}
       <div className="px-4 py-4 border-b border-borderc/80 flex items-center gap-3">
         {activeConfig?.themeConfig.logoUrl ? (
-          <img
-            src={activeConfig.themeConfig.logoUrl}
-            alt={activeConfig.themeConfig.businessName}
-            className="w-10 h-10 rounded-xl object-contain bg-surface-muted border border-borderc"
-          />
+          <div className="w-12 h-11 rounded-xl bg-white border border-borderc flex items-center justify-center p-1 shrink-0 overflow-hidden">
+            <img
+              src={activeConfig.themeConfig.logoUrl}
+              alt={activeConfig.themeConfig.businessName}
+              className="max-h-full max-w-full object-contain"
+            />
+          </div>
         ) : (
           <div className="w-10 h-10 rounded-xl btn-primary-grad text-white flex items-center justify-center font-extrabold text-base shadow-md shadow-teal-900/25 shrink-0">
             {(activeConfig?.themeConfig.businessName || 'R').slice(0, 1).toUpperCase()}
@@ -128,8 +176,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </div>
       </div>
 
-      {/* Glowing Quick New Bill Button */}
-      {can('pos.access') && isModuleEnabled('pos') && (
+      {/* Glowing Quick New Bill Button (hidden for Platform Super Admin & Dealers!) */}
+      {!isPlatformAdmin && !isDealer && can('pos.access') && isModuleEnabled('pos') && (
         <div className="px-3 pt-3 pb-1">
           <Button
             variant="accent"
@@ -173,11 +221,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   >
                     <Icon className="w-4 h-4 shrink-0" />
                     <span className="truncate flex-1">{item.label}</span>
-                    {item.id === 'subscription' && entitlements?.isTrialing && (
-                      <Badge tone="gold" className="px-1.5 py-0 text-[9px]">
-                        {entitlements.trialDaysRemaining}d
-                      </Badge>
-                    )}
                   </NavLink>
                 );
               })}
@@ -186,39 +229,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         })}
       </nav>
 
-      {/* Active Plan Mini-Card */}
-      {entitlements && (
-        <div className="mx-3 mb-2 p-3 rounded-xl bg-gradient-to-br from-primary/10 via-transparent to-amber-500/10 border border-primary/20">
-          <div className="flex items-center justify-between text-[11px] font-bold">
-            <span className="flex items-center gap-1 text-primary">
-              <Crown className="w-3.5 h-3.5" />
-              {entitlements.isTrialing ? 'Gold Trial' : entitlements.effectivePlanName}
-            </span>
-            <Badge tone={entitlements.isTrialing ? 'gold' : entitlements.effectivePlanCode === 'GOLD' ? 'gold' : entitlements.effectivePlanCode === 'SILVER' ? 'indigo' : 'slate'} className="px-1.5 py-0 text-[9px]">
-              {entitlements.isTrialing ? `${entitlements.trialDaysRemaining}d left` : entitlements.subscriptionStatus}
-            </Badge>
-          </div>
-          {entitlements.isTrialing && (
-            <div className="w-full h-1.5 rounded-full bg-surface-muted mt-2 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-amber-400 to-teal-500 transition-all duration-500"
-                style={{ width: `${Math.max(5, Math.min(100, (entitlements.trialDaysRemaining / Math.max(1, entitlements.trialDaysTotal)) * 100))}%` }}
-              />
-            </div>
-          )}
-          <button
-            onClick={() => {
-              navigate('/subscription');
-              onNavigate?.();
-            }}
-            className="mt-2 text-[11px] font-bold text-primary hover:underline"
-          >
-            {entitlements.effectivePlanCode === 'GOLD' && !entitlements.isTrialing ? 'Manage Plan →' : 'Upgrade Plan →'}
-          </button>
-        </div>
-      )}
-
-      {/* Profile Footer */}
+      {/* Profile Footer (no subscription promo card during billing/shop operations) */}
       <div className="p-3 border-t border-borderc/80 space-y-2">
         <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-surface-muted/65">
           <div className="w-8 h-8 rounded-full btn-primary-grad text-white font-bold text-xs flex items-center justify-center shrink-0">
@@ -274,33 +285,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        {/* Premium Trial / Downgrade Status Banner */}
-        {entitlements && entitlements.isTrialing && location.pathname !== '/subscription' && (
-          <div className="px-3 sm:px-5 py-2 bg-gradient-to-r from-teal-900 via-teal-800 to-indigo-900 text-white text-xs flex flex-wrap items-center justify-between gap-2 shrink-0 border-b border-white/10">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
-              <span className="font-bold">FREE Plan • Gold Premium Trial</span>
-              <span className="hidden sm:inline text-white/80">
-                — <strong>{entitlements.trialDaysRemaining} days remaining</strong>
-                {entitlements.trialEndsAt ? ` (ends ${formatDate(entitlements.trialEndsAt)})` : ''}. No auto-charge.
-              </span>
-            </div>
-            <Button variant="accent" size="sm" onClick={() => navigate('/subscription')}>
-              <Crown className="w-3.5 h-3.5" /> Upgrade Now
-            </Button>
-          </div>
-        )}
-        {entitlements && !entitlements.isTrialing && (entitlements.subscriptionStatus === 'DOWNGRADED_FREE' || entitlements.subscriptionStatus === 'EXPIRED') && location.pathname !== '/subscription' && (
-          <div className="px-3 sm:px-5 py-2 bg-gradient-to-r from-rose-700 to-amber-700 text-white text-xs flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0" />
-              <span>Your trial/plan ended — downgraded to <strong>Free Plan</strong>. All business data is safely preserved.</span>
-            </div>
-            <Button variant="accent" size="sm" onClick={() => navigate('/subscription')}>
-              Restore Premium
-            </Button>
-          </div>
-        )}
+        {/* Subscription banners intentionally hidden outside /subscription so billing workflows stay distraction-free */}
 
         {/* Top Header */}
         <header className="h-14 border-b border-borderc/80 glass-bar px-3 sm:px-5 flex items-center justify-between gap-3 shrink-0 sticky top-0 z-30">
@@ -334,6 +319,32 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 relative">
+            {/* Live Online / Offline / Pending Sync Pill */}
+            <button
+              type="button"
+              onClick={() => isOnline && pendingCount > 0 && syncNow()}
+              title={isOnline ? (pendingCount > 0 ? 'Click to sync pending offline bills' : 'Connected online') : 'Offline mode active — bills saved locally'}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-2.5 h-8 rounded-full text-[11px] font-bold border transition',
+                !isOnline
+                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                  : pendingCount > 0
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/25'
+                    : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+              )}
+            >
+              {syncing ? (
+                <RefreshCw className="w-3 h-3 animate-spin" />
+              ) : isOnline ? (
+                <Wifi className="w-3 h-3" />
+              ) : (
+                <WifiOff className="w-3 h-3" />
+              )}
+              <span className="hidden sm:inline">
+                {syncing ? 'Syncing…' : !isOnline ? 'Offline' : pendingCount > 0 ? `${pendingCount} Pending` : 'Online'}
+              </span>
+            </button>
+
             {/* Notification Bell */}
             {unreadNotifs.length > 0 && (
               <div className="relative">
@@ -390,6 +401,35 @@ export function Layout({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      {/* Mandatory Initial Password Change Dialog */}
+      <Modal
+        open={Boolean(user?.mustChangePassword)}
+        onClose={() => {}}
+        title="Update Your Initial Password"
+        size="sm"
+      >
+        <form onSubmit={submitForcedPasswordChange} className="space-y-3.5 text-sm">
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>For security, please replace your initial setup password before continuing.</span>
+          </div>
+          {pwErr && <p className="text-xs font-semibold text-rose-600">{pwErr}</p>}
+          <Field label="Current Password" required>
+            <Input type="password" required value={curPw} onChange={(e) => setCurPw(e.target.value)} placeholder="Enter initial password" />
+          </Field>
+          <Field label="New Password (min 8 characters)" required>
+            <Input type="password" required minLength={8} value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder="Choose a strong password" />
+          </Field>
+          <Field label="Confirm New Password" required>
+            <Input type="password" required minLength={8} value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} placeholder="Re-enter new password" />
+          </Field>
+          <div className="flex gap-2 pt-1">
+            <Button type="button" variant="secondary" className="flex-1" onClick={logout}>Sign Out</Button>
+            <Button type="submit" variant="primary" className="flex-1" loading={pwSaving}>Update Password</Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

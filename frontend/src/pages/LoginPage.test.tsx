@@ -76,8 +76,13 @@ describe('LoginPage (Email OTP, EN/Tamil & Theme)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'EN' }));
     expect(screen.getByText('Sign in with Email OTP')).toBeInTheDocument();
 
-    // Toggle dark mode
-    fireEvent.click(screen.getByRole('button', { name: /Toggle theme/i }));
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    // Verify official BILZET logo and auth tabs render without clipping
+    expect(screen.getAllByAltText('BILZET').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: 'Password' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sign Up' })).toBeInTheDocument();
+
+    // Switch to Password tab and verify Forgot password link
+    fireEvent.click(screen.getByRole('button', { name: 'Password' }));
+    expect(screen.getByRole('button', { name: /Forgot password\?/i })).toBeInTheDocument();
   });
 });

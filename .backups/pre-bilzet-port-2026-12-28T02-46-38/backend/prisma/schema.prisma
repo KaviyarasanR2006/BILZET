@@ -1,0 +1,1252 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum Locale {
+  en
+  ta
+}
+
+enum CounterSessionStatus {
+  OPEN
+  CLOSED
+}
+
+enum LoginEventType {
+  OTP_REQUESTED
+  OTP_VERIFIED
+  OTP_FAILED
+  OTP_EXPIRED
+  OTP_RATE_LIMITED
+  LOGIN_SUCCESS
+  LOGOUT
+  SESSION_REVOKED
+  ACCESS_DENIED
+}
+
+enum DiscountType {
+  NONE
+  PERCENT
+  FLAT
+}
+
+enum SaleType {
+  RETAIL
+  WHOLESALE
+}
+
+enum InvoiceStatus {
+  COMPLETED
+  PARTIALLY_RETURNED
+  RETURNED
+}
+
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  CREDIT
+  UNPAID
+}
+
+enum TransactionStatus {
+  SUCCESS
+  FAILED
+  PENDING
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  ORDERED
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+enum StockTransferStatus {
+  PENDING
+  IN_TRANSIT
+  RECEIVED
+  CANCELLED
+}
+
+enum StockMovementType {
+  OPENING
+  PURCHASE_GRN
+  SALE
+  RETURN_RESTORE
+  EXCHANGE_OUT
+  TRANSFER_OUT
+  TRANSFER_IN
+  ADJUSTMENT_ADD
+  ADJUSTMENT_SUB
+  DAMAGED
+  EXPIRED
+}
+
+enum ReturnType {
+  RETURN
+  EXCHANGE
+}
+
+enum ReturnStatus {
+  PENDING_APPROVAL
+  APPROVED
+  COMPLETED
+  REJECTED
+}
+
+enum ReturnItemCondition {
+  GOOD
+  DAMAGED
+  EXPIRED
+}
+
+enum PlanBillingCycle {
+  FREE
+  ANNUAL
+  MONTHLY
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  EXPIRED
+  DOWNGRADED_FREE
+  SUSPENDED
+  CANCELLED
+}
+
+enum SubscriptionPaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+enum NotificationChannel {
+  EMAIL
+  IN_APP
+}
+
+// ============================================================================
+// SAAS MULTI-TENANCY, SUBSCRIPTIONS & RAZORPAY PAYMENTS
+// ============================================================================
+
+model PlatformConfig {
+  id                   String   @id @default("default")
+  platformName         String   @default("RetailPOS Enterprise")
+  supportEmail         String   @default("support@retailpos.local")
+  companyGstin         String   @default("")
+  defaultTrialDays     Int      @default(30)
+  defaultGstRate       Decimal  @default(18) @db.Decimal(5, 2)
+  trialGrantPlanCode   String   @default("GOLD")
+  autoDowngradeEnabled Boolean  @default(true)
+  reminderDays         Json     @default("[7, 3, 1]")
+  updatedAt            DateTime @updatedAt
+}
+
+model SubscriptionPlan {
+  id            String           @id @default(cuid())
+  code          String           @unique // FREE, SILVER, GOLD
+  name          String
+  tagline       String           @default("")
+  description   String           @default("")
+  priceInr      Decimal          @default(0) @db.Decimal(14, 2)
+  gstRate       Decimal          @default(18) @db.Decimal(5, 2)
+  billingCycle  PlanBillingCycle @default(ANNUAL)
+  durationDays  Int              @default(365) // 0 for perpetual Free
+  trialDays     Int              @default(0)   // 30 for Free plan
+  isRecommended Boolean          @default(false)
+  isActive      Boolean          @default(true)
+  sortOrder     Int              @default(0)
+  limits        Json             @default("{}") // { maxBranches, maxUsers, maxProducts, maxInvoicesPerMonth } (-1 unlimited)
+  features      Json             @default("{}") // { featureKey: boolean }
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  tenants       Tenant[]
+  subscriptions Subscription[]
+  payments      SubscriptionPayment[]
+
+  @@index([isActive, sortOrder])
+}
+
+model Tenant {
+  id                 String             @id @default(cuid())
+  slug               String             @unique
+  name               String
+  ownerEmail         String
+  phone              String             @default("")
+  gstin              String             @default("")
+  address            String             @default("")
+  city               String             @default("")
+  state              String             @default("Tamil Nadu")
+  stateCode          String             @default("33")
+  isActive           Boolean            @default(true)
+  currentPlanId      String?
+  subscriptionStatus SubscriptionStatus @default(TRIAL)
+  isTrialing         Boolean            @default(true)
+  trialStartsAt      DateTime?
+  trialEndsAt        DateTime?
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  currentPlan   SubscriptionPlan?          @relation(fields: [currentPlanId], references: [id])
+  branches      Branch[]
+  users         User[]
+  subscriptions Subscription[]
+  payments      SubscriptionPayment[]
+  notifications SubscriptionNotification[]
+  auditLogs     AuditLog[]
+
+  @@index([subscriptionStatus, isActive])
+  @@index([trialEndsAt])
+  @@index([currentPeriodEnd])
+}
+
+model Subscription {
+  id          String             @id @default(cuid())
+  tenantId    String
+  planId      String
+  status      SubscriptionStatus
+  isTrial     Boolean            @default(false)
+  startsAt    DateTime
+  endsAt      DateTime?
+  baseAmount  Decimal            @default(0) @db.Decimal(14, 2)
+  gstAmount   Decimal            @default(0) @db.Decimal(14, 2)
+  totalAmount Decimal            @default(0) @db.Decimal(14, 2)
+  source      String             @default("SIGNUP_TRIAL") // SIGNUP_TRIAL | RAZORPAY | MANUAL_ADMIN | AUTO_DOWNGRADE
+  notes       String             @default("")
+  createdById String?
+  createdAt   DateTime           @default(now())
+
+  tenant   Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  plan     SubscriptionPlan      @relation(fields: [planId], references: [id])
+  payments SubscriptionPayment[]
+
+  @@index([tenantId, createdAt])
+  @@index([status])
+}
+
+model SubscriptionPayment {
+  id                String                    @id @default(cuid())
+  receiptNumber     String                    @unique
+  tenantId          String
+  planId            String
+  subscriptionId    String?
+  razorpayOrderId   String?                   @unique
+  razorpayPaymentId String?                   @unique
+  razorpaySignature String?
+  baseAmount        Decimal                   @db.Decimal(14, 2)
+  gstRate           Decimal                   @default(18) @db.Decimal(5, 2)
+  gstAmount         Decimal                   @db.Decimal(14, 2)
+  totalAmount       Decimal                   @db.Decimal(14, 2)
+  currency          String                    @default("INR")
+  status            SubscriptionPaymentStatus @default(CREATED)
+  method            String                    @default("RAZORPAY")
+  failureReason     String?
+  rawPayload        Json?
+  verifiedAt        DateTime?
+  paidAt            DateTime?
+  createdAt         DateTime                  @default(now())
+
+  tenant       Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  plan         SubscriptionPlan @relation(fields: [planId], references: [id])
+  subscription Subscription?    @relation(fields: [subscriptionId], references: [id])
+
+  @@index([tenantId, createdAt])
+  @@index([status, createdAt])
+}
+
+model SubscriptionNotification {
+  id        String              @id @default(cuid())
+  tenantId  String
+  type      String // TRIAL_STARTED | TRIAL_7D | TRIAL_3D | TRIAL_1D | TRIAL_EXPIRED | PLAN_ACTIVATED | PLAN_RENEWED | PAYMENT_FAILED
+  channel   NotificationChannel @default(IN_APP)
+  title     String
+  message   String
+  sentAt    DateTime            @default(now())
+  readAt    DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, sentAt])
+  @@index([tenantId, type])
+}
+
+// ============================================================================
+// ORGANIZATION, AUTHENTICATION & RBAC
+// ============================================================================
+
+model Branch {
+  id        String   @id @default(cuid())
+  tenantId  String?
+  code      String   @unique
+  name      String
+  address   String   @default("")
+  city      String   @default("")
+  state     String   @default("")
+  stateCode String   @default("33") // Default Tamil Nadu GST state code
+  pincode   String   @default("")
+  phone     String   @default("")
+  email     String   @default("")
+  gstin     String   @default("")
+  isActive  Boolean  @default(true)
+  settings  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant             Tenant?           @relation(fields: [tenantId], references: [id])
+  counters           Counter[]
+  counterSessions    CounterSession[]
+  users              User[]
+  sessions           Session[]
+  inventories        BranchInventory[]
+  batches            ProductBatch[]
+  stockMovements     StockMovement[]
+  purchaseOrders     PurchaseOrder[]
+  goodsReceipts      GoodsReceipt[]
+  transfersOut       StockTransfer[]  @relation("TransferFromBranch")
+  transfersIn        StockTransfer[]  @relation("TransferToBranch")
+  heldBills          HeldBill[]
+  invoiceSequences   InvoiceSequence[]
+  invoices           Invoice[]
+  payments           Payment[]
+  returns            ReturnRecord[]
+  expenses           Expense[]
+  supplierPayments   SupplierPayment[]
+  auditLogs          AuditLog[]
+
+  @@index([isActive])
+}
+
+model Counter {
+  id           String   @id @default(cuid())
+  branchId     String
+  code         String
+  name         String
+  printerWidth Int      @default(80)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  branch    Branch           @relation(fields: [branchId], references: [id])
+  sessions  CounterSession[]
+  heldBills HeldBill[]
+  invoices  Invoice[]
+  returns   ReturnRecord[]
+
+  @@unique([branchId, code])
+  @@index([branchId, isActive])
+}
+
+model CounterSession {
+  id                  String               @id @default(cuid())
+  branchId            String
+  counterId           String
+  userId              String
+  status              CounterSessionStatus @default(OPEN)
+  openingFloat        Decimal              @default(0) @db.Decimal(14, 2)
+  closingCashExpected Decimal?             @db.Decimal(14, 2)
+  closingCashActual   Decimal?             @db.Decimal(14, 2)
+  variance            Decimal?             @db.Decimal(14, 2)
+  notes               String?
+  openedAt            DateTime             @default(now())
+  closedAt            DateTime?
+
+  branch   Branch    @relation(fields: [branchId], references: [id])
+  counter  Counter   @relation(fields: [counterId], references: [id])
+  user     User      @relation(fields: [userId], references: [id])
+  invoices Invoice[]
+
+  @@index([branchId, counterId, status])
+  @@index([openedAt])
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  name        String
+  description String   @default("")
+  isSystem    Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  permissions RolePermission[]
+  users       User[]
+}
+
+model Permission {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  module      String
+  description String   @default("")
+
+  roles RolePermission[]
+
+  @@index([module])
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model User {
+  id              String    @id @default(cuid())
+  tenantId        String?
+  email           String    @unique
+  name            String
+  employeeCode    String?   @unique
+  phone           String?
+  branchId        String?
+  roleId          String
+  preferredLocale Locale    @default(en)
+  isActive        Boolean   @default(true)
+  lastLoginAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  tenant              Tenant?           @relation(fields: [tenantId], references: [id])
+  branch              Branch?           @relation(fields: [branchId], references: [id])
+  role                Role              @relation(fields: [roleId], references: [id])
+  otpCodes            OtpCode[]
+  sessions            Session[]
+  loginActivities     LoginActivity[]
+  counterSessions     CounterSession[]
+  heldBills           HeldBill[]
+  invoices            Invoice[]         @relation("CashierInvoices")
+  stockMovements      StockMovement[]
+  purchaseOrders      PurchaseOrder[]   @relation("POCreator")
+  approvedPOs         PurchaseOrder[]   @relation("POApprover")
+  goodsReceipts       GoodsReceipt[]
+  transfersRequested  StockTransfer[]   @relation("TransferRequester")
+  transfersApproved   StockTransfer[]   @relation("TransferApprover")
+  transfersReceived   StockTransfer[]   @relation("TransferReceiver")
+  returnsRequested    ReturnRecord[]    @relation("ReturnRequester")
+  returnsApproved     ReturnRecord[]    @relation("ReturnApprover")
+  expenses            Expense[]
+  supplierPayments    SupplierPayment[]
+  auditLogs           AuditLog[]
+  appConfigsCreated   AppConfig[]
+  invoiceEmailLogs    InvoiceEmailLog[]
+
+  @@index([branchId, isActive])
+  @@index([roleId])
+}
+
+model OtpCode {
+  id                String    @id @default(cuid())
+  email             String
+  userId            String?
+  codeHash          String
+  registrationData  Json?
+  expiresAt         DateTime
+  consumedAt        DateTime?
+  attempts          Int       @default(0)
+  resendAvailableAt DateTime
+  ipAddress         String?
+  userAgent         String?
+  createdAt         DateTime  @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([email, createdAt])
+  @@index([expiresAt])
+}
+
+model Session {
+  id             String    @id @default(cuid())
+  tokenHash      String    @unique
+  userId         String
+  activeBranchId String?
+  ipAddress      String?
+  userAgent      String?
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  lastSeenAt     DateTime  @default(now())
+  createdAt      DateTime  @default(now())
+
+  user         User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeBranch Branch? @relation(fields: [activeBranchId], references: [id])
+
+  @@index([userId, expiresAt])
+  @@index([revokedAt])
+}
+
+model LoginActivity {
+  id        String         @id @default(cuid())
+  userId    String?
+  email     String
+  event     LoginEventType
+  ipAddress String?
+  userAgent String?
+  metadata  Json?
+  createdAt DateTime       @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([email, createdAt])
+  @@index([userId, createdAt])
+  @@index([event, createdAt])
+}
+
+// ============================================================================
+// SUPER ADMIN CONTROL CENTER & I18N
+// ============================================================================
+
+model AppConfig {
+  id                    String   @id @default(cuid())
+  version               Int      @unique @default(autoincrement())
+  scope                 String   @default("GLOBAL") // "GLOBAL" or branchId
+  isActive              Boolean  @default(false)
+  labelOverrides        Json     @default("{\"en\":{},\"ta\":{}}")
+  fieldRules            Json     @default("{}")
+  enabledModules        Json     @default("{}")
+  dashboardWidgets      Json     @default("[]")
+  navMenus              Json     @default("[]")
+  themeConfig           Json     @default("{}")
+  billingRules          Json     @default("{}")
+  invoiceTemplate       Json     @default("{}")
+  notificationTemplates Json     @default("{}")
+  summary               String   @default("Initial configuration")
+  createdById           String?
+  createdAt             DateTime @default(now())
+
+  createdBy User? @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([scope, isActive])
+  @@index([createdAt])
+}
+
+model Translation {
+  id        String   @id @default(cuid())
+  locale    Locale
+  key       String
+  value     String
+  namespace String   @default("common")
+  updatedAt DateTime @updatedAt
+
+  @@unique([locale, key])
+  @@index([locale, namespace])
+}
+
+// ============================================================================
+// PRODUCT CATALOG
+// ============================================================================
+
+model Category {
+  id          String     @id @default(cuid())
+  name        String
+  slug        String     @unique
+  parentId    String?
+  description String     @default("")
+  sortOrder   Int        @default(0)
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  parent        Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children      Category[] @relation("CategoryTree")
+  products      Product[]  @relation("ProductCategory")
+  subProducts   Product[]  @relation("ProductSubcategory")
+
+  @@index([parentId, isActive])
+}
+
+model Brand {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String   @default("")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products Product[]
+}
+
+model Unit {
+  id              String   @id @default(cuid())
+  code            String   @unique
+  name            String
+  allowDecimalQty Boolean  @default(false)
+  isActive        Boolean  @default(true)
+
+  products Product[]
+}
+
+model Product {
+  id               String   @id @default(cuid())
+  name             String
+  sku              String   @unique
+  barcode          String?  @unique
+  hsnCode          String   @default("")
+  categoryId       String?
+  subcategoryId    String?
+  brandId          String?
+  unitId           String
+  imageUrl         String?
+  description      String   @default("")
+  purchasePrice    Decimal  @db.Decimal(14, 2)
+  sellingPrice     Decimal  @db.Decimal(14, 2)
+  mrp              Decimal  @db.Decimal(14, 2)
+  wholesalePrice   Decimal  @default(0) @db.Decimal(14, 2)
+  gstRate          Decimal  @default(0) @db.Decimal(5, 2)
+  taxInclusive     Boolean  @default(true)
+  minStockLevel    Decimal  @default(5) @db.Decimal(14, 3)
+  reorderLevel     Decimal  @default(10) @db.Decimal(14, 3)
+  isFrequentlySold Boolean  @default(false)
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  category          Category?           @relation("ProductCategory", fields: [categoryId], references: [id])
+  subcategory       Category?           @relation("ProductSubcategory", fields: [subcategoryId], references: [id])
+  brand             Brand?              @relation(fields: [brandId], references: [id])
+  unit              Unit                @relation(fields: [unitId], references: [id])
+  variants          ProductVariant[]
+  batches           ProductBatch[]
+  inventories       BranchInventory[]
+  stockMovements    StockMovement[]
+  purchaseItems     PurchaseOrderItem[]
+  receiptItems      GoodsReceiptItem[]
+  transferItems     StockTransferItem[]
+  invoiceItems      InvoiceItem[]
+  returnItems       ReturnItem[]
+
+  @@index([name])
+  @@index([sku])
+  @@index([barcode])
+  @@index([categoryId, isActive])
+  @@index([brandId, isActive])
+  @@index([isFrequentlySold, isActive])
+  @@index([isActive, updatedAt])
+}
+
+model ProductVariant {
+  id             String   @id @default(cuid())
+  productId      String
+  name           String
+  sku            String   @unique
+  barcode        String?  @unique
+  purchasePrice  Decimal  @db.Decimal(14, 2)
+  sellingPrice   Decimal  @db.Decimal(14, 2)
+  mrp            Decimal  @db.Decimal(14, 2)
+  wholesalePrice Decimal  @default(0) @db.Decimal(14, 2)
+  attributes     Json     @default("{}")
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  product        Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
+  batches        ProductBatch[]
+  inventories    BranchInventory[]
+  stockMovements StockMovement[]
+  purchaseItems  PurchaseOrderItem[]
+  receiptItems   GoodsReceiptItem[]
+  transferItems  StockTransferItem[]
+  invoiceItems   InvoiceItem[]
+  returnItems    ReturnItem[]
+
+  @@index([productId, isActive])
+}
+
+model ProductBatch {
+  id               String    @id @default(cuid())
+  branchId         String
+  productId        String
+  variantId        String?
+  batchNumber      String
+  manufacturedDate DateTime?
+  expiryDate       DateTime?
+  purchasePrice    Decimal   @db.Decimal(14, 2)
+  mrp              Decimal   @db.Decimal(14, 2)
+  qtyOnHand        Decimal   @default(0) @db.Decimal(14, 3)
+  isActive         Boolean   @default(true)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  branch         Branch              @relation(fields: [branchId], references: [id])
+  product        Product             @relation(fields: [productId], references: [id])
+  variant        ProductVariant?     @relation(fields: [variantId], references: [id])
+  stockMovements StockMovement[]
+  transferItems  StockTransferItem[]
+  invoiceItems   InvoiceItem[]
+  returnItems    ReturnItem[]
+
+  @@index([branchId, productId, expiryDate])
+  @@index([expiryDate])
+  @@index([batchNumber])
+}
+
+// ============================================================================
+// INVENTORY, SUPPLIERS, PURCHASING & EXPENSES
+// ============================================================================
+
+model BranchInventory {
+  id          String   @id @default(cuid())
+  branchId    String
+  productId   String
+  variantId   String?
+  // Unique sentinel key prevents PostgreSQL NULL-uniqueness pitfalls for non-variant rows
+  stockKey    String   @unique
+  qtyOnHand   Decimal  @default(0) @db.Decimal(14, 3)
+  reservedQty Decimal  @default(0) @db.Decimal(14, 3)
+  averageCost Decimal  @default(0) @db.Decimal(14, 2)
+  updatedAt   DateTime @updatedAt
+
+  branch  Branch          @relation(fields: [branchId], references: [id])
+  product Product         @relation(fields: [productId], references: [id])
+  variant ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@index([branchId, productId])
+  @@index([branchId, qtyOnHand])
+}
+
+model Supplier {
+  id                 String   @id @default(cuid())
+  code               String   @unique
+  name               String
+  contactPerson      String   @default("")
+  phone              String   @default("")
+  email              String   @default("")
+  gstin              String   @default("")
+  address            String   @default("")
+  stateCode          String   @default("33")
+  paymentTermsDays   Int      @default(30)
+  outstandingBalance Decimal  @default(0) @db.Decimal(14, 2)
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  purchaseOrders PurchaseOrder[]
+  goodsReceipts  GoodsReceipt[]
+  payments       SupplierPayment[]
+
+  @@index([name])
+  @@index([isActive])
+}
+
+model PurchaseOrder {
+  id           String              @id @default(cuid())
+  poNumber     String              @unique
+  branchId     String
+  supplierId   String
+  status       PurchaseOrderStatus @default(DRAFT)
+  expectedDate DateTime?
+  subtotal     Decimal             @default(0) @db.Decimal(14, 2)
+  taxTotal     Decimal             @default(0) @db.Decimal(14, 2)
+  grandTotal   Decimal             @default(0) @db.Decimal(14, 2)
+  notes        String              @default("")
+  createdById  String
+  approvedById String?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  branch     Branch              @relation(fields: [branchId], references: [id])
+  supplier   Supplier            @relation(fields: [supplierId], references: [id])
+  createdBy  User                @relation("POCreator", fields: [createdById], references: [id])
+  approvedBy User?               @relation("POApprover", fields: [approvedById], references: [id])
+  items      PurchaseOrderItem[]
+  receipts   GoodsReceipt[]
+
+  @@index([branchId, status, createdAt])
+  @@index([supplierId])
+}
+
+model PurchaseOrderItem {
+  id              String  @id @default(cuid())
+  purchaseOrderId String
+  productId       String
+  variantId       String?
+  orderedQty      Decimal @db.Decimal(14, 3)
+  receivedQty     Decimal @default(0) @db.Decimal(14, 3)
+  unitCost        Decimal @db.Decimal(14, 2)
+  gstRate         Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount       Decimal @default(0) @db.Decimal(14, 2)
+  lineTotal       Decimal @db.Decimal(14, 2)
+
+  purchaseOrder PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  product       Product         @relation(fields: [productId], references: [id])
+  variant       ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@index([purchaseOrderId])
+}
+
+model GoodsReceipt {
+  id              String        @id @default(cuid())
+  grnNumber       String        @unique
+  purchaseOrderId String?
+  branchId        String
+  supplierId      String
+  invoiceRef      String        @default("")
+  subtotal        Decimal       @db.Decimal(14, 2)
+  taxTotal        Decimal       @db.Decimal(14, 2)
+  grandTotal      Decimal       @db.Decimal(14, 2)
+  amountPaid      Decimal       @default(0) @db.Decimal(14, 2)
+  paymentStatus   PaymentStatus @default(UNPAID)
+  notes           String        @default("")
+  receivedById    String
+  receivedAt      DateTime      @default(now())
+
+  purchaseOrder PurchaseOrder?     @relation(fields: [purchaseOrderId], references: [id])
+  branch        Branch             @relation(fields: [branchId], references: [id])
+  supplier      Supplier           @relation(fields: [supplierId], references: [id])
+  receivedBy    User               @relation(fields: [receivedById], references: [id])
+  items         GoodsReceiptItem[]
+  payments      SupplierPayment[]
+
+  @@index([branchId, receivedAt])
+  @@index([supplierId])
+}
+
+model GoodsReceiptItem {
+  id             String    @id @default(cuid())
+  goodsReceiptId String
+  productId      String
+  variantId      String?
+  batchNumber    String?
+  expiryDate     DateTime?
+  qtyReceived    Decimal   @db.Decimal(14, 3)
+  unitCost       Decimal   @db.Decimal(14, 2)
+  mrp            Decimal   @default(0) @db.Decimal(14, 2)
+  gstRate        Decimal   @default(0) @db.Decimal(5, 2)
+  taxAmount      Decimal   @default(0) @db.Decimal(14, 2)
+  lineTotal      Decimal   @db.Decimal(14, 2)
+
+  goodsReceipt GoodsReceipt    @relation(fields: [goodsReceiptId], references: [id], onDelete: Cascade)
+  product      Product         @relation(fields: [productId], references: [id])
+  variant      ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@index([goodsReceiptId])
+}
+
+model SupplierPayment {
+  id             String   @id @default(cuid())
+  branchId       String
+  supplierId     String
+  goodsReceiptId String?
+  amount         Decimal  @db.Decimal(14, 2)
+  method         String   @default("BANK_TRANSFER")
+  reference      String   @default("")
+  notes          String   @default("")
+  paidById       String
+  paidAt         DateTime @default(now())
+
+  branch       Branch        @relation(fields: [branchId], references: [id])
+  supplier     Supplier      @relation(fields: [supplierId], references: [id])
+  goodsReceipt GoodsReceipt? @relation(fields: [goodsReceiptId], references: [id])
+  paidBy       User          @relation(fields: [paidById], references: [id])
+
+  @@index([supplierId, paidAt])
+}
+
+model StockTransfer {
+  id             String              @id @default(cuid())
+  transferNumber String              @unique
+  fromBranchId   String
+  toBranchId     String
+  status         StockTransferStatus @default(PENDING)
+  notes          String              @default("")
+  requestedById  String
+  approvedById   String?
+  receivedById   String?
+  createdAt      DateTime            @default(now())
+  dispatchedAt   DateTime?
+  receivedAt     DateTime?
+
+  fromBranch  Branch              @relation("TransferFromBranch", fields: [fromBranchId], references: [id])
+  toBranch    Branch              @relation("TransferToBranch", fields: [toBranchId], references: [id])
+  requestedBy User                @relation("TransferRequester", fields: [requestedById], references: [id])
+  approvedBy  User?               @relation("TransferApprover", fields: [approvedById], references: [id])
+  receivedBy  User?               @relation("TransferReceiver", fields: [receivedById], references: [id])
+  items       StockTransferItem[]
+
+  @@index([fromBranchId, status])
+  @@index([toBranchId, status])
+}
+
+model StockTransferItem {
+  id              String  @id @default(cuid())
+  stockTransferId String
+  productId       String
+  variantId       String?
+  batchId         String?
+  qtyRequested    Decimal @db.Decimal(14, 3)
+  qtyTransferred  Decimal @default(0) @db.Decimal(14, 3)
+
+  stockTransfer StockTransfer   @relation(fields: [stockTransferId], references: [id], onDelete: Cascade)
+  product       Product         @relation(fields: [productId], references: [id])
+  variant       ProductVariant? @relation(fields: [variantId], references: [id])
+  batch         ProductBatch?   @relation(fields: [batchId], references: [id])
+
+  @@index([stockTransferId])
+}
+
+model StockMovement {
+  id            String            @id @default(cuid())
+  branchId      String
+  productId     String
+  variantId     String?
+  batchId       String?
+  type          StockMovementType
+  qtyDelta      Decimal           @db.Decimal(14, 3)
+  balanceBefore Decimal           @db.Decimal(14, 3)
+  balanceAfter  Decimal           @db.Decimal(14, 3)
+  unitCost      Decimal           @default(0) @db.Decimal(14, 2)
+  referenceType String            @default("")
+  referenceId   String            @default("")
+  reason        String            @default("")
+  performedById String
+  createdAt     DateTime          @default(now())
+
+  branch      Branch          @relation(fields: [branchId], references: [id])
+  product     Product         @relation(fields: [productId], references: [id])
+  variant     ProductVariant? @relation(fields: [variantId], references: [id])
+  batch       ProductBatch?   @relation(fields: [batchId], references: [id])
+  performedBy User            @relation(fields: [performedById], references: [id])
+
+  @@index([branchId, productId, createdAt])
+  @@index([type, createdAt])
+  @@index([referenceType, referenceId])
+}
+
+model Expense {
+  id            String   @id @default(cuid())
+  branchId      String
+  category      String
+  description   String
+  amount        Decimal  @db.Decimal(14, 2)
+  paymentMethod String   @default("CASH")
+  reference     String   @default("")
+  expenseDate   DateTime @default(now())
+  recordedById  String
+  createdAt     DateTime @default(now())
+
+  branch     Branch @relation(fields: [branchId], references: [id])
+  recordedBy User   @relation(fields: [recordedById], references: [id])
+
+  @@index([branchId, expenseDate])
+  @@index([category])
+}
+
+// ============================================================================
+// CUSTOMERS
+// ============================================================================
+
+model CustomerGroup {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  discountPct Decimal  @default(0) @db.Decimal(5, 2)
+  description String   @default("")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  customers Customer[]
+}
+
+model Customer {
+  id                 String   @id @default(cuid())
+  code               String   @unique
+  name               String
+  phone              String   @default("")
+  email              String   @default("")
+  gstin              String   @default("")
+  address            String   @default("")
+  stateCode          String   @default("33")
+  groupId            String?
+  loyaltyPoints      Int      @default(0)
+  storeCredit        Decimal  @default(0) @db.Decimal(14, 2)
+  outstandingBalance Decimal  @default(0) @db.Decimal(14, 2)
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  group     CustomerGroup? @relation(fields: [groupId], references: [id])
+  heldBills HeldBill[]
+  invoices  Invoice[]
+  returns   ReturnRecord[]
+
+  @@index([name])
+  @@index([phone])
+  @@index([email])
+  @@index([isActive])
+}
+
+// ============================================================================
+// POS BILLING, INVOICES & PAYMENTS
+// ============================================================================
+
+model InvoiceSequence {
+  id         String @id @default(cuid())
+  branchId   String
+  prefix     String
+  fiscalYear String
+  lastNumber Int    @default(0)
+
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@unique([branchId, prefix, fiscalYear])
+}
+
+model HeldBill {
+  id                String       @id @default(cuid())
+  branchId          String
+  counterId         String?
+  userId            String
+  holdCode          String
+  customerId        String?
+  saleType          SaleType     @default(RETAIL)
+  itemsJson         Json
+  billDiscountType  DiscountType @default(NONE)
+  billDiscountValue Decimal      @default(0) @db.Decimal(14, 2)
+  isInterState      Boolean      @default(false)
+  notes             String       @default("")
+  createdAt         DateTime     @default(now())
+  expiresAt         DateTime?
+
+  branch   Branch    @relation(fields: [branchId], references: [id])
+  counter  Counter?  @relation(fields: [counterId], references: [id])
+  user     User      @relation(fields: [userId], references: [id])
+  customer Customer? @relation(fields: [customerId], references: [id])
+
+  @@index([branchId, createdAt])
+}
+
+model Invoice {
+  id                 String        @id @default(cuid())
+  invoiceNumber      String        @unique
+  idempotencyKey     String        @unique
+  branchId           String
+  counterId          String?
+  counterSessionId   String?
+  cashierId          String
+  customerId         String?
+  saleType           SaleType      @default(RETAIL)
+  status             InvoiceStatus @default(COMPLETED)
+  paymentStatus      PaymentStatus @default(PAID)
+  isInterState       Boolean       @default(false)
+  taxInclusive       Boolean       @default(true)
+  subtotal           Decimal       @db.Decimal(14, 2)
+  itemDiscountTotal  Decimal       @default(0) @db.Decimal(14, 2)
+  billDiscountType   DiscountType  @default(NONE)
+  billDiscountValue  Decimal       @default(0) @db.Decimal(14, 2)
+  billDiscountAmount Decimal       @default(0) @db.Decimal(14, 2)
+  taxableAmount      Decimal       @db.Decimal(14, 2)
+  cgstAmount         Decimal       @default(0) @db.Decimal(14, 2)
+  sgstAmount         Decimal       @default(0) @db.Decimal(14, 2)
+  igstAmount         Decimal       @default(0) @db.Decimal(14, 2)
+  taxTotal           Decimal       @db.Decimal(14, 2)
+  loyaltyEarned      Int           @default(0)
+  loyaltyRedeemed    Int           @default(0)
+  loyaltyDiscount    Decimal       @default(0) @db.Decimal(14, 2)
+  roundingAdjustment Decimal       @default(0) @db.Decimal(14, 2)
+  grandTotal         Decimal       @db.Decimal(14, 2)
+  amountReceived     Decimal       @db.Decimal(14, 2)
+  balanceReturned    Decimal       @default(0) @db.Decimal(14, 2)
+  estimatedCost      Decimal       @default(0) @db.Decimal(14, 2)
+  estimatedProfit    Decimal       @default(0) @db.Decimal(14, 2)
+  reprintCount       Int           @default(0)
+  notes              String        @default("")
+  createdAt          DateTime      @default(now())
+
+  branch          Branch            @relation(fields: [branchId], references: [id])
+  counter         Counter?          @relation(fields: [counterId], references: [id])
+  counterSession  CounterSession?   @relation(fields: [counterSessionId], references: [id])
+  cashier         User              @relation("CashierInvoices", fields: [cashierId], references: [id])
+  customer        Customer?         @relation(fields: [customerId], references: [id])
+  items           InvoiceItem[]
+  payments        Payment[]
+  returns         ReturnRecord[]    @relation("OriginalInvoiceReturns")
+  exchangeReturn  ReturnRecord?     @relation("ExchangeInvoice")
+  emailLogs       InvoiceEmailLog[]
+
+  @@index([branchId, createdAt])
+  @@index([cashierId, createdAt])
+  @@index([customerId, createdAt])
+  @@index([status, createdAt])
+  @@index([paymentStatus])
+}
+
+model InvoiceItem {
+  id             String       @id @default(cuid())
+  invoiceId      String
+  productId      String
+  variantId      String?
+  batchId        String?
+  productName    String
+  sku            String
+  hsnCode        String       @default("")
+  unitCode       String       @default("PCS")
+  quantity       Decimal      @db.Decimal(14, 3)
+  returnedQty    Decimal      @default(0) @db.Decimal(14, 3)
+  unitPrice      Decimal      @db.Decimal(14, 2)
+  unitCost       Decimal      @default(0) @db.Decimal(14, 2)
+  mrp            Decimal      @default(0) @db.Decimal(14, 2)
+  discountType   DiscountType @default(NONE)
+  discountValue  Decimal      @default(0) @db.Decimal(14, 2)
+  discountAmount Decimal      @default(0) @db.Decimal(14, 2)
+  taxableAmount  Decimal      @db.Decimal(14, 2)
+  gstRate        Decimal      @default(0) @db.Decimal(5, 2)
+  cgstRate       Decimal      @default(0) @db.Decimal(5, 2)
+  sgstRate       Decimal      @default(0) @db.Decimal(5, 2)
+  igstRate       Decimal      @default(0) @db.Decimal(5, 2)
+  cgstAmount     Decimal      @default(0) @db.Decimal(14, 2)
+  sgstAmount     Decimal      @default(0) @db.Decimal(14, 2)
+  igstAmount     Decimal      @default(0) @db.Decimal(14, 2)
+  taxAmount      Decimal      @default(0) @db.Decimal(14, 2)
+  lineTotal      Decimal      @db.Decimal(14, 2)
+
+  invoice     Invoice         @relation(fields: [invoiceId], references: [id])
+  product     Product         @relation(fields: [productId], references: [id])
+  variant     ProductVariant? @relation(fields: [variantId], references: [id])
+  batch       ProductBatch?   @relation(fields: [batchId], references: [id])
+  returnItems ReturnItem[]
+
+  @@index([invoiceId])
+  @@index([productId])
+}
+
+model Payment {
+  id          String            @id @default(cuid())
+  invoiceId   String
+  branchId    String
+  method      String // CASH, UPI, CARD, STORE_CREDIT, CREDIT, or custom payment method code
+  amount      Decimal           @db.Decimal(14, 2)
+  referenceNo String            @default("")
+  status      TransactionStatus @default(SUCCESS)
+  metadata    Json?
+  createdAt   DateTime          @default(now())
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+  branch  Branch  @relation(fields: [branchId], references: [id])
+
+  @@index([branchId, method, createdAt])
+  @@index([invoiceId])
+}
+
+model InvoiceEmailLog {
+  id           String   @id @default(cuid())
+  invoiceId    String
+  recipient    String
+  channel      String   @default("EMAIL")
+  status       String
+  errorMessage String?
+  sentById     String
+  createdAt    DateTime @default(now())
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+  sentBy  User    @relation(fields: [sentById], references: [id])
+
+  @@index([invoiceId, createdAt])
+}
+
+// ============================================================================
+// RETURNS, REFUNDS, EXCHANGES & CREDIT NOTES
+// ============================================================================
+
+model ReturnRecord {
+  id                String       @id @default(cuid())
+  returnNumber      String       @unique
+  invoiceId         String
+  branchId          String
+  counterId         String?
+  customerId        String?
+  type              ReturnType   @default(RETURN)
+  status            ReturnStatus @default(PENDING_APPROVAL)
+  reason            String
+  refundMethod      String       @default("CASH")
+  subtotal          Decimal      @db.Decimal(14, 2)
+  taxTotal          Decimal      @db.Decimal(14, 2)
+  totalRefundAmount Decimal      @db.Decimal(14, 2)
+  creditNoteNumber  String?      @unique
+  exchangeInvoiceId String?      @unique
+  requestedById     String
+  approvedById      String?
+  approvedAt        DateTime?
+  notes             String       @default("")
+  createdAt         DateTime     @default(now())
+
+  invoice         Invoice      @relation("OriginalInvoiceReturns", fields: [invoiceId], references: [id])
+  exchangeInvoice Invoice?     @relation("ExchangeInvoice", fields: [exchangeInvoiceId], references: [id])
+  branch          Branch       @relation(fields: [branchId], references: [id])
+  counter         Counter?     @relation(fields: [counterId], references: [id])
+  customer        Customer?    @relation(fields: [customerId], references: [id])
+  requestedBy     User         @relation("ReturnRequester", fields: [requestedById], references: [id])
+  approvedBy      User?        @relation("ReturnApprover", fields: [approvedById], references: [id])
+  items           ReturnItem[]
+
+  @@index([branchId, status, createdAt])
+  @@index([invoiceId])
+}
+
+model ReturnItem {
+  id              String              @id @default(cuid())
+  returnId        String
+  invoiceItemId   String
+  productId       String
+  variantId       String?
+  batchId         String?
+  quantity        Decimal             @db.Decimal(14, 3)
+  unitPrice       Decimal             @db.Decimal(14, 2)
+  taxAmount       Decimal             @db.Decimal(14, 2)
+  refundAmount    Decimal             @db.Decimal(14, 2)
+  restockEligible Boolean             @default(true)
+  condition       ReturnItemCondition @default(GOOD)
+
+  returnRecord ReturnRecord    @relation(fields: [returnId], references: [id])
+  invoiceItem  InvoiceItem     @relation(fields: [invoiceItemId], references: [id])
+  product      Product         @relation(fields: [productId], references: [id])
+  variant      ProductVariant? @relation(fields: [variantId], references: [id])
+  batch        ProductBatch?   @relation(fields: [batchId], references: [id])
+
+  @@index([returnId])
+  @@index([invoiceItemId])
+}
+
+// ============================================================================
+// AUDIT LOGGING
+// ============================================================================
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  tenantId   String?
+  branchId   String?
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  before     Json?
+  after      Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id])
+  branch Branch? @relation(fields: [branchId], references: [id])
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([branchId, createdAt])
+  @@index([entityType, entityId])
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+}

@@ -3,7 +3,7 @@ import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { asyncHandler, AppError } from '../lib/errors.js';
-import { requireAuth, requireFeature, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requireFeature, requirePermission, requireTenantDataAccess } from '../middleware/auth.js';
 import { resolveBranchId, resolveOptionalBranchFilter } from '../lib/branch.js';
 import { applyAtomicStockChange } from '../lib/inventory.js';
 import { nextDocumentNumber } from '../lib/sequence.js';
@@ -11,7 +11,7 @@ import { getActiveAppConfig } from '../lib/configService.js';
 import { recordAudit } from '../lib/audit.js';
 
 export const returnsRouter = Router();
-returnsRouter.use(requireAuth);
+returnsRouter.use(requireAuth, requireTenantDataAccess);
 
 returnsRouter.get(
   '/',

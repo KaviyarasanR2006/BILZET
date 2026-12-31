@@ -4,6 +4,7 @@ export type DiscountType = 'NONE' | 'PERCENT' | 'FLAT';
 export interface UserProfile {
   id: string;
   tenantId?: string | null;
+  dealerId?: string | null;
   email: string;
   name: string;
   employeeCode?: string | null;
@@ -12,6 +13,7 @@ export interface UserProfile {
   branchId: string | null;
   activeBranchId: string | null;
   preferredLocale: Locale;
+  mustChangePassword?: boolean;
   permissions: string[];
 }
 
@@ -36,6 +38,7 @@ export interface TenantEntitlements {
   effectivePlanName: string;
   subscriptionStatus: string;
   isTrialing: boolean;
+  trialUsed?: boolean;
   trialDaysTotal: number;
   trialDaysRemaining: number;
   trialStartsAt: string | null;
@@ -133,6 +136,8 @@ export interface AppConfig {
     businessName: string;
     tagline: string;
     logoUrl: string;
+    signatureUrl?: string;
+    sealUrl?: string;
     mode: 'light' | 'dark';
     primaryColor: string;
     accentColor: string;
@@ -155,11 +160,14 @@ export interface AppConfig {
     paymentMethods: PaymentMethodConfig[];
     returnPolicy: string;
     invoiceFooter: string;
+    paymentInstructions?: string;
+    autoEmailInvoice?: boolean;
     enableInterStateGst: boolean;
     requireCounterSession: boolean;
   };
   invoiceTemplate: {
     defaultFormat: 'THERMAL_80' | 'THERMAL_58' | 'A4';
+    templateStyle?: 'CLASSIC' | 'MODERN' | 'COMPACT';
     headerTitle: string;
     showLogo: boolean;
     showGstin: boolean;
@@ -234,6 +242,7 @@ export interface CustomerItem {
   gstin: string;
   address: string;
   stateCode: string;
+  logoUrl?: string | null;
   groupId?: string | null;
   group?: { id: string; name: string; discountPct: number } | null;
   loyaltyPoints: number;

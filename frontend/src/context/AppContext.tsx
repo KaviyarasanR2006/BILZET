@@ -80,7 +80,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (acc) root.style.setProperty('--color-accent', acc);
     if (theme.fontFamily) root.style.setProperty('--app-font', `'${theme.fontFamily}'`);
     if (theme.borderRadius) root.style.setProperty('--app-radius', theme.borderRadius);
-    document.title = theme.businessName || 'RetailPOS Enterprise';
+    document.title = theme.businessName || 'BILZET';
   }, [activeConfig?.themeConfig]);
 
   const refreshSession = useCallback(async () => {

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Search, History, Users } from 'lucide-react';
+import { Plus, Search, History, Users, Image as ImageIcon, Trash2 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { formatCurrency, formatDateTime, useDebouncedValue } from '../lib/utils';
@@ -16,7 +16,7 @@ export function CustomersPage() {
   const dq = useDebouncedValue(q, 200);
   const [modalOpen, setModalOpen] = useState(false);
   const [historyId, setHistoryId] = useState<string | null>(null);
-  const [form, setForm] = useState({ name: '', phone: '', email: '', gstin: '', address: '', stateCode: '33', groupId: '' });
+  const [form, setForm] = useState({ name: '', phone: '', email: '', gstin: '', address: '', stateCode: '33', groupId: '', whatsappOptIn: true });
 
   const customersQ = useQuery({
     queryKey: ['customers', dq],
@@ -35,10 +35,30 @@ export function CustomersPage() {
       await api.post('/parties/customers', form);
       toast('Customer saved.', 'success');
       setModalOpen(false);
-      setForm({ name: '', phone: '', email: '', gstin: '', address: '', stateCode: '33', groupId: '' });
+      setForm({ name: '', phone: '', email: '', gstin: '', address: '', stateCode: '33', groupId: '', whatsappOptIn: true });
       queryClient.invalidateQueries({ queryKey: ['customers'] });
     } catch (err) {
       toast(err instanceof ApiError ? err.message : 'Failed to save customer.', 'error');
+    }
+  };
+
+  const handleUploadCustomerLogo = async (customerId: string, file: File) => {
+    try {
+      await api.upload(`/parties/customers/${customerId}/logo`, file);
+      queryClient.invalidateQueries({ queryKey: ['customers'] });
+      toast('Customer logo updated!', 'success');
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'Logo upload failed.', 'error');
+    }
+  };
+
+  const handleRemoveCustomerLogo = async (customerId: string) => {
+    try {
+      await api.delete(`/parties/customers/${customerId}/logo`);
+      queryClient.invalidateQueries({ queryKey: ['customers'] });
+      toast('Customer logo removed.', 'info');
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'Could not remove logo.', 'error');
     }
   };
 
@@ -78,8 +98,41 @@ export function CustomersPage() {
                 {customersQ.data.items.map((c) => (
                   <tr key={c.id} className="hover:bg-surface-muted/40">
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-ink">{c.name}</div>
-                      <div className="text-[11px] text-ink-muted">{c.code} {c.gstin ? `• GSTIN ${c.gstin}` : ''}</div>
+                      <div className="flex items-center gap-3">
+                        {c.logoUrl ? (
+                          <img src={c.logoUrl} alt={c.name} className="w-10 h-10 rounded-lg object-contain bg-white border border-borderc p-0.5 shrink-0" />
+                        ) : (
+                          <div className="w-10 h-10 rounded-lg bg-surface-muted text-ink-muted flex items-center justify-center font-bold text-xs shrink-0">
+                            {c.name.slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-ink truncate">{c.name}</div>
+                          <div className="text-[11px] text-ink-muted">{c.code} {c.gstin ? `• GSTIN ${c.gstin}` : ''}</div>
+                          {can('customers.manage') && (
+                            <div className="flex items-center gap-2 mt-1">
+                              <label className="text-[10px] font-bold text-primary hover:underline cursor-pointer inline-flex items-center gap-1">
+                                <ImageIcon className="w-3 h-3" /> {c.logoUrl ? 'Replace Logo' : 'Upload Logo'}
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  className="hidden"
+                                  onChange={(e) => e.target.files?.[0] && handleUploadCustomerLogo(c.id, e.target.files[0])}
+                                />
+                              </label>
+                              {c.logoUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveCustomerLogo(c.id)}
+                                  className="text-[10px] text-rose-500 hover:underline inline-flex items-center gap-0.5"
+                                >
+                                  <Trash2 className="w-2.5 h-2.5" /> Remove
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     </td>
                     <td className="px-4 py-3"><Badge tone="teal">{c.group?.name || 'Standard'}</Badge></td>
                     <td className="px-4 py-3 text-xs text-ink-muted">{c.phone || '-'}<br />{c.email || ''}</td>
@@ -111,6 +164,15 @@ export function CustomersPage() {
           </Field>
           <Field label="State Code"><Input value={form.stateCode} onChange={(e) => setForm({ ...form, stateCode: e.target.value })} /></Field>
           {fr('address').visible && <div className="sm:col-span-2"><Field label="Address" required={fr('address').required}><Input required={fr('address').required} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></Field></div>}
+          <label className="sm:col-span-2 flex items-center gap-2 text-xs text-ink cursor-pointer">
+            <input
+              type="checkbox"
+              checked={form.whatsappOptIn}
+              onChange={(e) => setForm({ ...form, whatsappOptIn: e.target.checked })}
+              className="accent-primary w-4 h-4"
+            />
+            Customer opted in to receive invoices on WhatsApp
+          </label>
           <div className="sm:col-span-2 flex justify-end pt-2"><Button type="submit" variant="primary">Save Customer</Button></div>
         </form>
       </Modal>

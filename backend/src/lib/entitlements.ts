@@ -12,6 +12,7 @@ export interface TenantEntitlements {
   effectivePlanName: string;
   subscriptionStatus: string;
   isTrialing: boolean;
+  trialUsed: boolean;
   trialDaysTotal: number;
   trialDaysRemaining: number;
   trialStartsAt: string | null;
@@ -207,7 +208,7 @@ export async function getTenantEntitlements(tenantId: string): Promise<TenantEnt
   const [branches, users, products, invoicesThisMonth, unreadNotifications] = await Promise.all([
     prisma.branch.count({ where: { tenantId: tenant.id, isActive: true } }),
     prisma.user.count({ where: { tenantId: tenant.id, isActive: true } }),
-    prisma.product.count({ where: { isActive: true } }),
+    prisma.product.count({ where: { tenantId: tenant.id, isActive: true } }),
     prisma.invoice.count({
       where: {
         branch: { tenantId: tenant.id },
@@ -232,6 +233,7 @@ export async function getTenantEntitlements(tenantId: string): Promise<TenantEnt
     effectivePlanName: effectivePlan?.name ?? 'Free',
     subscriptionStatus: tenant.subscriptionStatus,
     isTrialing: tenant.isTrialing && !!tenant.trialEndsAt && tenant.trialEndsAt > now,
+    trialUsed: Boolean(tenant.trialUsed || tenant.trialStartsAt),
     trialDaysTotal,
     trialDaysRemaining,
     trialStartsAt: tenant.trialStartsAt?.toISOString() ?? null,

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Search, Printer, Mail, MessageCircle, Eye, Receipt } from 'lucide-react';
+import { Search, Printer, Mail, MessageCircle, Eye, Receipt, Ban } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { formatCurrency, formatDateTime, useDebouncedValue } from '../lib/utils';
@@ -19,6 +19,9 @@ export function InvoicesPage() {
   const [page, setPage] = useState(1);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [emailInput, setEmailInput] = useState('');
+  const [cancelTarget, setCancelTarget] = useState<{ id: string; invoiceNumber: string } | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelling, setCancelling] = useState(false);
 
   const { data, isLoading } = useQuery({
     queryKey: ['invoices', user?.activeBranchId, dq, status, from, to, page],
@@ -41,6 +44,12 @@ export function InvoicesPage() {
     enabled: !!detailId,
   });
 
+  const emailLogsQuery = useQuery({
+    queryKey: ['invoice-email-logs', detailId],
+    queryFn: () => api.get<any[]>(`/pos/invoices/${detailId}/email-logs`),
+    enabled: !!detailId,
+  });
+
   const openPdf = async (id: string, format: 'THERMAL_80' | 'THERMAL_58' | 'A4', countReprint = false) => {
     if (countReprint && can('invoices.reprint')) {
       try {
@@ -60,8 +69,16 @@ export function InvoicesPage() {
       return;
     }
     try {
-      const res = await api.post<{ delivered: boolean; mode: string }>(`/pos/invoices/${id}/share-email`, { email: recipient });
-      toast(res.delivered ? `Invoice emailed (${res.mode}).` : 'SMTP unconfigured; email logged.', res.delivered ? 'success' : 'info');
+      const res = await api.post<{ delivered: boolean; mode: string; status?: string; error?: string }>(`/pos/invoices/${id}/share-email`, { email: recipient });
+      queryClient.invalidateQueries({ queryKey: ['invoice-detail', id] });
+      queryClient.invalidateQueries({ queryKey: ['invoice-email-logs', id] });
+      queryClient.invalidateQueries({ queryKey: ['invoices'] });
+      toast(
+        res.delivered
+          ? `Invoice emailed (${res.mode}).`
+          : res.error || 'SMTP unconfigured; delivery logged.',
+        res.delivered ? 'success' : 'error'
+      );
     } catch (err) {
       toast(err instanceof ApiError ? err.message : 'Failed to send email.', 'error');
     }
@@ -69,10 +86,48 @@ export function InvoicesPage() {
 
   const handleWhatsApp = async (id: string) => {
     try {
-      const res = await api.get<{ url: string }>(`/pos/invoices/${id}/whatsapp-link`);
-      window.open(res.url, '_blank', 'noopener,noreferrer');
+      const apiRes = await api.post<{ sent?: boolean; status?: string; error?: string; fallbackShareUrl?: string }>(`/whatsapp/send-invoice/${id}`, {});
+      if (apiRes.sent) {
+        toast('Invoice sent via WhatsApp Business Cloud API!', 'success');
+        return;
+      }
+      if (apiRes.fallbackShareUrl) {
+        toast(apiRes.error || 'WhatsApp API not configured — opening WhatsApp share link.', 'info');
+        window.open(apiRes.fallbackShareUrl, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      if (apiRes.error) toast(apiRes.error, 'error');
+    } catch {
+      try {
+        const res = await api.get<{ url: string }>(`/pos/invoices/${id}/whatsapp-link`);
+        window.open(res.url, '_blank', 'noopener,noreferrer');
+      } catch (err) {
+        toast(err instanceof ApiError ? err.message : 'Failed to generate WhatsApp link.', 'error');
+      }
+    }
+  };
+
+  const handleCancelInvoice = async () => {
+    if (!cancelTarget) return;
+    if (!cancelReason.trim()) {
+      toast('Please enter a cancellation reason.', 'error');
+      return;
+    }
+    setCancelling(true);
+    try {
+      await api.post(`/pos/invoices/${cancelTarget.id}/cancel`, { reason: cancelReason.trim() });
+      toast(`Invoice ${cancelTarget.invoiceNumber} cancelled & stock restored.`, 'success');
+      setCancelTarget(null);
+      setCancelReason('');
+      queryClient.invalidateQueries({ queryKey: ['invoices'] });
+      queryClient.invalidateQueries({ queryKey: ['invoice-detail', cancelTarget.id] });
+      queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      queryClient.invalidateQueries({ queryKey: ['inventory-stock'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
-      toast(err instanceof ApiError ? err.message : 'Failed to generate WhatsApp link.', 'error');
+      toast(err instanceof ApiError ? err.message : 'Failed to cancel invoice.', 'error');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -90,6 +145,7 @@ export function InvoicesPage() {
           <option value="COMPLETED">Completed</option>
           <option value="PARTIALLY_RETURNED">Partially Returned</option>
           <option value="RETURNED">Returned</option>
+          <option value="CANCELLED">Cancelled</option>
         </Select>
         <Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
         <Input type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
@@ -127,7 +183,7 @@ export function InvoicesPage() {
                       <Badge tone={inv.paymentStatus === 'PAID' ? 'green' : 'amber'}>{inv.paymentStatus}</Badge>
                     </td>
                     <td className="px-4 py-3 text-center">
-                      <Badge tone={inv.status === 'COMPLETED' ? 'teal' : inv.status === 'RETURNED' ? 'red' : 'amber'}>{inv.status}</Badge>
+                      <Badge tone={inv.status === 'COMPLETED' ? 'teal' : inv.status === 'RETURNED' || inv.status === 'CANCELLED' ? 'red' : 'amber'}>{inv.status}</Badge>
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <Button size="sm" variant="ghost" onClick={() => { setDetailId(inv.id); setEmailInput(inv.customer?.email || ''); }}>
@@ -160,11 +216,17 @@ export function InvoicesPage() {
           <LoadingSpinner />
         ) : (
           <div className="space-y-4 text-sm">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-xl bg-surface-muted/60 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3 rounded-xl bg-surface-muted/60 text-xs">
               <div><span className="text-ink-muted block">Date</span><span className="font-semibold">{formatDateTime(detailQuery.data.createdAt)}</span></div>
               <div><span className="text-ink-muted block">Customer</span><span className="font-semibold">{detailQuery.data.customer?.name || 'Walk-in'}</span></div>
               <div><span className="text-ink-muted block">Cashier</span><span className="font-semibold">{detailQuery.data.cashier?.name}</span></div>
               <div><span className="text-ink-muted block">Reprints</span><span className="font-semibold">{detailQuery.data.reprintCount}</span></div>
+              <div>
+                <span className="text-ink-muted block">Email Delivery</span>
+                <Badge dot tone={detailQuery.data.emailStatus === 'SENT' ? 'green' : detailQuery.data.emailStatus === 'FAILED' ? 'red' : 'slate'}>
+                  {detailQuery.data.emailStatus || 'NOT_SENT'}
+                </Badge>
+              </div>
             </div>
 
             <div className="overflow-x-auto border border-borderc rounded-xl">
@@ -246,9 +308,60 @@ export function InvoicesPage() {
                   </Button>
                 </>
               )}
+              {can('invoices.cancel') && detailQuery.data.status !== 'CANCELLED' && detailQuery.data.status !== 'RETURNED' && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => {
+                    setCancelTarget({ id: detailQuery.data.id, invoiceNumber: detailQuery.data.invoiceNumber });
+                    setCancelReason('');
+                  }}
+                >
+                  <Ban className="w-3.5 h-3.5" /> Cancel Invoice
+                </Button>
+              )}
             </div>
+
+            {detailQuery.data.status === 'CANCELLED' && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300">
+                <p className="font-bold">Invoice Cancelled</p>
+                <p>{detailQuery.data.cancelReason || 'Stock restored automatically.'}</p>
+              </div>
+            )}
+
+            {emailLogsQuery.data && emailLogsQuery.data.length > 0 && (
+              <div className="p-3 rounded-xl bg-surface-muted/45 border border-borderc/70 text-xs space-y-1.5">
+                <p className="font-bold text-ink">Email Delivery History</p>
+                {emailLogsQuery.data.map((log) => (
+                  <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-ink">{log.recipient}</span>
+                    <div className="flex items-center gap-2">
+                      <Badge tone={String(log.status).startsWith('SENT') ? 'green' : 'red'}>{log.status}</Badge>
+                      <span className="text-ink-muted">{formatDateTime(log.createdAt)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
+      </Modal>
+
+      <Modal open={!!cancelTarget} onClose={() => setCancelTarget(null)} title={`Cancel Invoice ${cancelTarget?.invoiceNumber ?? ''}`} size="sm">
+        <div className="space-y-3">
+          <p className="text-xs text-ink-muted">
+            Cancelling will keep the financial record for audit compliance, restore all deducted stock back to inventory, and reverse loyalty/credit balances.
+          </p>
+          <Input
+            value={cancelReason}
+            onChange={(e) => setCancelReason(e.target.value)}
+            placeholder="Reason for cancellation (e.g., wrong billing, customer cancelled)"
+          />
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setCancelTarget(null)}>Close</Button>
+            <Button variant="danger" loading={cancelling} onClick={handleCancelInvoice}>Confirm Cancellation</Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

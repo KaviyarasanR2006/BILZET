@@ -16,5 +16,9 @@
     "test": "npm --prefix backend run test && npm --prefix frontend run test",
     "typecheck": "npm --prefix backend run typecheck && npm --prefix frontend run typecheck",
     "e2e": "npx playwright test --config=tests/playwright.config.ts"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.121.0"
   }
 }

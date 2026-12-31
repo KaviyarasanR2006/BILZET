@@ -18,7 +18,9 @@ export interface AuthContext {
   roleName: string;
   branchId: string | null;
   activeBranchId: string | null;
+  dealerId: string | null;
   preferredLocale: 'en' | 'ta';
+  mustChangePassword: boolean;
   permissions: Set<string>;
 }
 
@@ -90,7 +92,9 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
       roleName: session.user.role.name,
       branchId: session.user.branchId,
       activeBranchId: session.activeBranchId ?? session.user.branchId,
+      dealerId: session.user.dealerId ?? null,
       preferredLocale: session.user.preferredLocale,
+      mustChangePassword: session.user.mustChangePassword,
       permissions: permSet,
     };
 
@@ -184,4 +188,47 @@ export function requirePlatformSuperAdmin(req: Request, _res: Response, next: Ne
     return;
   }
   next(new AppError(403, 'Platform Super Admin access required.', 'FORBIDDEN'));
+}
+
+/**
+ * Privacy Wall: restricts platform Super Admin & Dealer accounts from viewing
+ * tenant-private operational data (products, prices, inventory, invoices, buyers, suppliers, sales reports).
+ * Every tenant user must have an active tenantId.
+ */
+export function requireTenantDataAccess(req: Request, _res: Response, next: NextFunction) {
+  if (!req.auth) {
+    next(new AppError(401, 'Authentication required.', 'UNAUTHORIZED'));
+    return;
+  }
+  if (req.auth.roleKey === 'SUPER_ADMIN' && !req.auth.tenantId) {
+    next(
+      new AppError(
+        403,
+        'Privacy policy: Platform Super Admin cannot access tenant-private operational data (products, inventory, invoices, buyers, or sales). Use the Platform Overview, CA/Accounting, or Dealer portals.',
+        'TENANT_DATA_PRIVACY_RESTRICTED'
+      )
+    );
+    return;
+  }
+  if (req.auth.roleKey === 'DEALER') {
+    next(new AppError(403, 'Dealers can only access assigned businesses via the Dealer portal.', 'DEALER_SCOPE_RESTRICTED'));
+    return;
+  }
+  if (!req.auth.tenantId) {
+    next(new AppError(403, 'Your account is not linked to a business tenant.', 'TENANT_UNASSIGNED'));
+    return;
+  }
+  next();
+}
+
+export function requireDealerAccess(req: Request, _res: Response, next: NextFunction) {
+  if (!req.auth) {
+    next(new AppError(401, 'Authentication required.', 'UNAUTHORIZED'));
+    return;
+  }
+  if (req.auth.roleKey === 'DEALER' || req.auth.roleKey === 'SUPER_ADMIN' || req.auth.permissions.has('dealer.portal')) {
+    next();
+    return;
+  }
+  next(new AppError(403, 'Dealer portal access required.', 'FORBIDDEN'));
 }

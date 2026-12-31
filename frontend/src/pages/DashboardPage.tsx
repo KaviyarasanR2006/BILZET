@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -44,12 +45,33 @@ interface DashboardData {
     monthlyProfit: number;
     monthlyInvoices: number;
     totalInvoices: number;
+    totalProducts: number;
+    totalCustomers: number;
+    totalStockUnits: number;
     inventoryValue: number;
     customerOutstanding: number;
     pendingPayments: number;
     lowStockCount: number;
     expiringSoonCount: number;
   };
+  lastUpdatedAt?: string;
+  lowStockProducts?: Array<{
+    productId: string;
+    name: string;
+    sku: string;
+    qtyOnHand: number;
+    reorderLevel: number;
+    unitCode: string;
+  }>;
+  recentTransactions?: Array<{
+    id: string;
+    method: string;
+    amount: number;
+    referenceNo: string;
+    invoiceNumber: string;
+    customerName: string;
+    createdAt: string;
+  }>;
   salesTrend: Array<{ date: string; label: string; sales: number; profit: number; invoices: number }>;
   paymentSplit: Array<{ method: string; amount: number }>;
   topProducts: Array<{ productId: string; productName: string; qty: number; revenue: number }>;
@@ -68,16 +90,41 @@ interface DashboardData {
 const PIE_COLORS = ['#0D9488', '#F59E0B', '#4F46E5', '#0284C7', '#E11D48', '#64748B'];
 
 export function DashboardPage() {
-  const { user, activeConfig, entitlements, t, can } = useApp();
+  const { user, activeConfig, entitlements, refreshSession, t, can, toast } = useApp();
   const navigate = useNavigate();
   const sym = activeConfig?.billingRules?.currencySymbol || '₹';
+  const [startingTrial, setStartingTrial] = useState(false);
 
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const activateTrial = async () => {
+    setStartingTrial(true);
+    try {
+      await api.post('/subscriptions/activate-trial');
+      await refreshSession();
+      toast('30-day Gold Premium trial activated!', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to start trial.', 'error');
+    } finally {
+      setStartingTrial(false);
+    }
+  };
+
+  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: ['dashboard', user?.activeBranchId],
     queryFn: () => api.get<DashboardData>(`/reports/dashboard${user?.activeBranchId ? `?branchId=${user.activeBranchId}` : ''}`),
   });
 
   if (isLoading) return <DashboardSkeleton />;
+
+  if (isError) {
+    return (
+      <Card className="p-8 max-w-md mx-auto mt-10 text-center space-y-3">
+        <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
+        <p className="font-bold text-ink">Unable to load live database dashboard</p>
+        <p className="text-xs text-ink-muted">{error instanceof Error ? error.message : 'Please check server connectivity and try again.'}</p>
+        <Button variant="primary" size="sm" onClick={() => refetch()}>Retry</Button>
+      </Card>
+    );
+  }
 
   const k = data?.kpis;
 
@@ -85,7 +132,7 @@ export function DashboardPage() {
     <div className="space-y-5 max-w-[1480px] mx-auto animate-page">
       <PageHeader
         title={t('dashboard.title')}
-        subtitle={`Live overview for ${user?.name} • ${user?.roleName}`}
+        subtitle={`Live PostgreSQL overview for ${user?.name} • ${user?.roleName}${data?.lastUpdatedAt ? ` • Updated ${formatDateTime(data.lastUpdatedAt)}` : ''}`}
         badge={
           entitlements?.isTrialing ? (
             <Badge tone="gold" dot>{entitlements.trialDaysRemaining}d Gold Trial Left</Badge>
@@ -144,6 +191,11 @@ export function DashboardPage() {
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!entitlements.isTrialing && !entitlements.trialUsed && entitlements.effectivePlanCode === 'FREE' && can('subscription.manage') && (
+                <Button variant="primary" size="md" loading={startingTrial} onClick={activateTrial}>
+                  <Sparkles className="w-4 h-4" /> Activate 30 Days Premium Access
+                </Button>
+              )}
               <Button variant="accent" size="md" onClick={() => navigate('/subscription')}>
                 <Sparkles className="w-4 h-4" />
                 {entitlements.effectivePlanCode === 'GOLD' && !entitlements.isTrialing ? 'Manage Subscription' : 'View Plans & Upgrade'}
@@ -188,36 +240,36 @@ export function DashboardPage() {
           onClick={() => navigate('/invoices')}
         />
         <StatCard
-          label="Inventory Value (Cost)"
-          value={<AnimatedNumber value={k?.inventoryValue ?? 0} prefix={sym} decimals={2} />}
-          sub="Live branch stock valuation"
-          icon={<Warehouse className="w-5 h-5" />}
+          label="Total Products"
+          value={<AnimatedNumber value={k?.totalProducts ?? 0} />}
+          sub="Active SKUs in database"
+          icon={<Package className="w-5 h-5" />}
           tone="teal"
-          onClick={() => navigate('/inventory')}
+          onClick={() => navigate('/products')}
         />
         <StatCard
-          label={t('dashboard.lowStock')}
-          value={<AnimatedNumber value={k?.lowStockCount ?? 0} />}
-          sub={`${k?.expiringSoonCount ?? 0} expiring within 30 days`}
-          icon={<AlertTriangle className="w-5 h-5" />}
-          tone="amber"
-          onClick={() => navigate('/inventory')}
-        />
-        <StatCard
-          label="Customer Outstanding"
-          value={<AnimatedNumber value={k?.customerOutstanding ?? 0} prefix={sym} decimals={2} />}
-          sub="Total credit receivable"
+          label="Total Customers"
+          value={<AnimatedNumber value={k?.totalCustomers ?? 0} />}
+          sub={`Outstanding: ${formatCurrency(k?.customerOutstanding ?? 0, sym)}`}
           icon={<Users className="w-5 h-5" />}
           tone="rose"
           onClick={() => navigate('/customers')}
         />
         <StatCard
-          label="Pending Payments"
-          value={<AnimatedNumber value={k?.pendingPayments ?? 0} />}
-          sub="Unpaid / partial / credit bills"
-          icon={<Hourglass className="w-5 h-5" />}
+          label="Current Inventory Stock"
+          value={<AnimatedNumber value={k?.totalStockUnits ?? 0} decimals={2} />}
+          sub={`Value: ${formatCurrency(k?.inventoryValue ?? 0, sym)}`}
+          icon={<Warehouse className="w-5 h-5" />}
+          tone="indigo"
+          onClick={() => navigate('/inventory')}
+        />
+        <StatCard
+          label={t('dashboard.lowStock')}
+          value={<AnimatedNumber value={k?.lowStockCount ?? 0} />}
+          sub={`${k?.pendingPayments ?? 0} pending bills • ${k?.expiringSoonCount ?? 0} expiring soon`}
+          icon={<AlertTriangle className="w-5 h-5" />}
           tone="amber"
-          onClick={() => navigate('/invoices')}
+          onClick={() => navigate('/inventory')}
         />
       </div>
 
@@ -304,12 +356,87 @@ export function DashboardPage() {
           {can('pos.access') && <Button size="sm" variant="accent" onClick={() => navigate('/pos')}><ShoppingCart className="w-3.5 h-3.5" /> New Bill</Button>}
           {can('products.view') && <Button size="sm" variant="secondary" onClick={() => navigate('/products')}><Package className="w-3.5 h-3.5" /> Products</Button>}
           {can('inventory.view') && <Button size="sm" variant="secondary" onClick={() => navigate('/inventory')}><Warehouse className="w-3.5 h-3.5" /> Stock</Button>}
-          {can('reports.sales') && <Button size="sm" variant="secondary" onClick={() => navigate('/reports')}><BarChart3 className="w-3.5 h-3.5" /> GST Reports</Button>}
+          {can('reports.tax') && <Button size="sm" variant="secondary" onClick={() => navigate('/gst-reports')}><BarChart3 className="w-3.5 h-3.5" /> GST Reports</Button>}
           <Button size="sm" variant="secondary" onClick={() => navigate('/subscription')}><Crown className="w-3.5 h-3.5 text-amber-500" /> Plans</Button>
         </div>
       </Card>
 
-      {/* Bottom Tables */}
+      {/* Bottom Tables Row 1: Recent Transactions & Low-Stock */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card className="p-4 sm:p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-bold text-ink">Recent Transactions (Payments)</h2>
+            <button onClick={() => navigate('/invoices')} className="text-xs font-bold text-primary hover:underline">
+              Invoices →
+            </button>
+          </div>
+          {data?.recentTransactions?.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-xs text-ink-muted border-b border-borderc">
+                    <th className="text-left py-2 font-semibold">Invoice</th>
+                    <th className="text-left py-2 font-semibold">Method</th>
+                    <th className="text-right py-2 font-semibold">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-borderc/60">
+                  {data.recentTransactions.map((tx) => (
+                    <tr key={tx.id} className="hover:bg-surface-muted/40 transition">
+                      <td className="py-2">
+                        <div className="font-semibold text-ink text-xs">{tx.invoiceNumber}</div>
+                        <div className="text-[11px] text-ink-muted">{tx.customerName} • {formatDateTime(tx.createdAt)}</div>
+                      </td>
+                      <td className="py-2"><Badge tone="teal">{tx.method}</Badge></td>
+                      <td className="py-2 text-right font-bold tabular-nums text-emerald-600">{formatCurrency(tx.amount, sym)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyState icon={<Hourglass className="w-5 h-5" />} title="No transactions recorded yet" />
+          )}
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-bold text-ink">Low-Stock Products</h2>
+            <button onClick={() => navigate('/inventory')} className="text-xs font-bold text-primary hover:underline">
+              Inventory →
+            </button>
+          </div>
+          {data?.lowStockProducts?.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-xs text-ink-muted border-b border-borderc">
+                    <th className="text-left py-2 font-semibold">Product</th>
+                    <th className="text-right py-2 font-semibold">Stock</th>
+                    <th className="text-right py-2 font-semibold">Reorder</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-borderc/60">
+                  {data.lowStockProducts.map((lp) => (
+                    <tr key={lp.productId} className="hover:bg-surface-muted/40 transition">
+                      <td className="py-2">
+                        <div className="font-semibold text-ink text-xs">{lp.name}</div>
+                        <div className="text-[11px] font-mono text-ink-muted">{lp.sku}</div>
+                      </td>
+                      <td className="py-2 text-right"><Badge tone={lp.qtyOnHand <= 0 ? 'red' : 'amber'}>{lp.qtyOnHand} {lp.unitCode}</Badge></td>
+                      <td className="py-2 text-right text-xs text-ink-muted tabular-nums">{lp.reorderLevel}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyState icon={<Package className="w-5 h-5" />} title="All products are sufficiently stocked" />
+          )}
+        </Card>
+      </div>
+
+      {/* Bottom Tables Row 2 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-4 sm:p-5">
           <h2 className="text-sm font-bold text-ink mb-3">{t('dashboard.topProducts')}</h2>

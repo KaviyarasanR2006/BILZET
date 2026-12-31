@@ -48,6 +48,20 @@ export function SubscriptionPage() {
   const queryClient = useQueryClient();
 
   const [payingPlan, setPayingPlan] = useState<string | null>(null);
+  const [activatingTrial, setActivatingTrial] = useState(false);
+
+  const handleActivateTrial = async () => {
+    setActivatingTrial(true);
+    try {
+      await api.post('/subscriptions/activate-trial');
+      await Promise.all([refreshSession(), queryClient.invalidateQueries({ queryKey: ['subscription-me'] })]);
+      toast('Your 30-day Gold Premium trial is now active!', 'success');
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'Unable to activate trial.', 'error');
+    } finally {
+      setActivatingTrial(false);
+    }
+  };
   const [txState, setTxState] = useState<{
     status: 'processing' | 'success' | 'failed';
     title: string;
@@ -199,17 +213,26 @@ export function SubscriptionPage() {
               </div>
               <p className="text-xs sm:text-sm text-slate-300">
                 {entitlements.isTrialing
-                  ? `You have ${entitlements.trialDaysRemaining} of ${entitlements.trialDaysTotal} trial days left (expires ${entitlements.trialEndsAt ? formatDate(entitlements.trialEndsAt) : ''}). No card required, no automatic charge.`
+                  ? `Activated ${entitlements.trialStartsAt ? formatDate(entitlements.trialStartsAt) : '-'} • Expires ${entitlements.trialEndsAt ? formatDate(entitlements.trialEndsAt) : '-'} • ${entitlements.trialDaysRemaining} of ${entitlements.trialDaysTotal} days remaining.`
                   : entitlements.currentPeriodEnd
                     ? `Current paid cycle valid through ${formatDate(entitlements.currentPeriodEnd)}.`
-                    : 'Currently on Free essentials plan. All your historical business data is safely retained.'}
+                    : entitlements.trialUsed
+                      ? 'Your one-time 30-day Premium trial has ended. You are on the Free plan with mandatory BILZET invoice branding and all business data safely preserved.'
+                      : 'Currently on Free plan (includes mandatory BILZET invoice branding). Activate your optional 30-day Premium trial anytime.'}
               </p>
               {entitlements.isTrialing && (
-            <div className="w-full max-w-lg h-2.5 rounded-full bg-white/15 overflow-hidden">
+                <div className="w-full max-w-lg h-2.5 rounded-full bg-white/15 overflow-hidden">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-amber-300 via-emerald-400 to-teal-300 transition-all duration-700"
                     style={{ width: `${Math.max(5, (entitlements.trialDaysRemaining / Math.max(1, entitlements.trialDaysTotal)) * 100)}%` }}
                   />
+                </div>
+              )}
+              {!entitlements.isTrialing && !entitlements.trialUsed && entitlements.effectivePlanCode === 'FREE' && (
+                <div className="pt-1">
+                  <Button variant="accent" size="md" loading={activatingTrial} onClick={handleActivateTrial}>
+                    <Sparkles className="w-4 h-4" /> Activate 30 Days Premium Access
+                  </Button>
                 </div>
               )}
             </div>
@@ -394,7 +417,45 @@ export function SubscriptionPage() {
         </div>
       </Card>
 
-      {/* Payment History & Receipts */}
+      {/* Subscription History (Trials, Activations, Renewals & Downgrades) */}
+      {!meQ.data?.isPlatformAdmin && (
+        <Card className="overflow-hidden">
+          <div className="px-5 py-4 border-b border-borderc flex items-center justify-between">
+            <h2 className="text-base font-extrabold text-ink">Subscription History</h2>
+            <Badge tone="teal">{meQ.data?.subscriptions?.length ?? 0} records</Badge>
+          </div>
+          {!meQ.data?.subscriptions?.length ? (
+            <p className="p-8 text-center text-xs text-ink-muted">No subscription events recorded yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs sm:text-sm">
+                <thead className="bg-surface-muted/60 text-ink-muted border-b border-borderc">
+                  <tr>
+                    <th className="text-left px-4 py-3">Plan</th>
+                    <th className="text-left px-4 py-3">Status</th>
+                    <th className="text-left px-4 py-3">Start Date</th>
+                    <th className="text-left px-4 py-3">Expiry Date</th>
+                    <th className="text-left px-4 py-3">Source / Note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-borderc/60">
+                  {meQ.data.subscriptions.map((s: any) => (
+                    <tr key={s.id}>
+                      <td className="px-4 py-3 font-bold">{s.plan?.name || '-'}{s.isTrial ? ' (Trial)' : ''}</td>
+                      <td className="px-4 py-3"><Badge tone={s.status === 'ACTIVE' || s.status === 'TRIAL' ? 'green' : 'slate'}>{s.status}</Badge></td>
+                      <td className="px-4 py-3 text-xs text-ink-muted">{formatDate(s.startsAt)}</td>
+                      <td className="px-4 py-3 text-xs text-ink-muted">{s.endsAt ? formatDate(s.endsAt) : '—'}</td>
+                      <td className="px-4 py-3 text-xs text-ink-muted">{s.notes || s.source}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Payment History Table */}
       {!meQ.data?.isPlatformAdmin && (
         <Card className="overflow-hidden">
           <div className="px-5 py-4 border-b border-borderc flex items-center justify-between">

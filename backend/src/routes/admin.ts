@@ -121,6 +121,8 @@ const SaveConfigSchema = z.object({
       ),
       returnPolicy: z.string().max(1000),
       invoiceFooter: z.string().max(500),
+      paymentInstructions: z.string().max(500).optional().default(''),
+      autoEmailInvoice: z.boolean().optional().default(false),
       enableInterStateGst: z.boolean(),
       requireCounterSession: z.boolean(),
     })
@@ -496,8 +498,9 @@ adminRouter.get(
   requirePermission('branches.view'),
   asyncHandler(async (req, res) => {
     const hasAll = req.auth!.roleKey === 'SUPER_ADMIN' || req.auth!.permissions.has('admin.all_branches');
+    const tenantScope = req.auth!.tenantId ? { tenantId: req.auth!.tenantId } : {};
     const branches = await prisma.branch.findMany({
-      where: hasAll ? {} : { id: req.auth!.branchId ?? '' },
+      where: hasAll ? tenantScope : { ...tenantScope, id: req.auth!.branchId ?? '' },
       orderBy: { name: 'asc' },
       include: { counters: { orderBy: { code: 'asc' } }, _count: { select: { users: true } } },
     });
@@ -542,8 +545,12 @@ adminRouter.put(
   requirePermission('branches.manage'),
   asyncHandler(async (req, res) => {
     const data = BranchSchema.partial().parse(req.body);
+    const targetBranch = await prisma.branch.findFirst({
+      where: { id: req.params.id, ...(req.auth!.tenantId ? { tenantId: req.auth!.tenantId } : {}) },
+    });
+    if (!targetBranch) throw new AppError(404, 'Branch not found.', 'NOT_FOUND');
     const branch = await prisma.branch.update({
-      where: { id: req.params.id },
+      where: { id: targetBranch.id },
       data: { ...data, ...(data.code ? { code: data.code.toUpperCase() } : {}) },
     });
     await recordAudit({ req, userId: req.auth!.userId, action: 'BRANCH_UPDATED', entityType: 'Branch', entityId: branch.id, after: data });
@@ -561,8 +568,12 @@ adminRouter.post(
       printerWidth: z.union([z.literal(58), z.literal(80)]).default(80),
     });
     const parsed = schema.parse(req.body);
+    const targetBranch = await prisma.branch.findFirst({
+      where: { id: req.params.branchId, ...(req.auth!.tenantId ? { tenantId: req.auth!.tenantId } : {}) },
+    });
+    if (!targetBranch) throw new AppError(404, 'Branch not found.', 'NOT_FOUND');
     const counter = await prisma.counter.create({
-      data: { branchId: req.params.branchId, code: parsed.code.toUpperCase(), name: parsed.name, printerWidth: parsed.printerWidth },
+      data: { branchId: targetBranch.id, code: parsed.code.toUpperCase(), name: parsed.name, printerWidth: parsed.printerWidth },
     });
     res.status(201).json({ success: true, data: counter });
   })
@@ -634,7 +645,10 @@ adminRouter.put(
   requirePermission('users.manage'),
   asyncHandler(async (req, res) => {
     const data = UserSchema.partial().parse(req.body);
-    const target = await prisma.user.findUnique({ where: { id: req.params.id }, include: { role: true } });
+    const target = await prisma.user.findFirst({
+      where: { id: req.params.id, ...(req.auth!.tenantId ? { tenantId: req.auth!.tenantId } : {}) },
+      include: { role: true },
+    });
     if (!target) throw new AppError(404, 'User not found.', 'NOT_FOUND');
 
     if (target.role.key === 'SUPER_ADMIN' && req.auth!.roleKey !== 'SUPER_ADMIN') {
@@ -679,8 +693,10 @@ adminRouter.get(
     const entityType = typeof req.query.entityType === 'string' && req.query.entityType ? req.query.entityType : undefined;
     const action = typeof req.query.action === 'string' && req.query.action ? req.query.action : undefined;
     const hasAll = req.auth!.roleKey === 'SUPER_ADMIN' || req.auth!.permissions.has('admin.all_branches');
+    const isPlatformAdmin = req.auth!.roleKey === 'SUPER_ADMIN' && !req.auth!.tenantId;
 
     const where = {
+      ...(isPlatformAdmin ? {} : req.auth!.tenantId ? { tenantId: req.auth!.tenantId } : {}),
       ...(hasAll ? {} : { branchId: req.auth!.branchId ?? '' }),
       ...(entityType ? { entityType } : {}),
       ...(action ? { action: { contains: action, mode: 'insensitive' as const } } : {}),
