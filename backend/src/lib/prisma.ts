@@ -12,6 +12,5 @@ export const prisma =
     log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
   });
 
-if (!env.IS_PROD) {
-  globalThis.__retailposPrisma = prisma;
-}
+// Reuse singleton across warm serverless invocations (e.g., Vercel + Neon PostgreSQL)
+globalThis.__retailposPrisma = prisma;

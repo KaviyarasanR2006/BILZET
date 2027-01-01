@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import crypto from 'node:crypto';
@@ -107,6 +108,11 @@ const resolvedSmtpFrom =
   raw.SMTP_FROM || `"${raw.SMTP_FROM_NAME || 'BILZET'}" <${resolvedFromEmail}>`;
 const baseOrigins = raw.APP_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean);
 const devOrigins = raw.NODE_ENV !== 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : [];
+const isVercel = Boolean(process.env.VERCEL);
+const vercelOrigins = [
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '',
+].filter(Boolean);
 
 const resolvedGoogleRedirectUri =
   raw.GOOGLE_REDIRECT_URI ||
@@ -116,6 +122,7 @@ const googlePlaceholders = new Set(['your_client_id', 'your_client_secret', 'cha
 
 export const env = {
   ...raw,
+  TRUST_PROXY: raw.TRUST_PROXY || isVercel,
   SMTP_PASS: resolvedSmtpPassword,
   SMTP_PASSWORD: resolvedSmtpPassword,
   SMTP_FROM_EMAIL: resolvedFromEmail,
@@ -123,10 +130,16 @@ export const env = {
   SMTP_IS_LOCAL_CAPTURE: ['localhost', '127.0.0.1', 'mailpit', 'mailhog'].includes((raw.SMTP_HOST || '').toLowerCase()),
   SESSION_SECRET: raw.SESSION_SECRET ?? ephemeralSessionSecret,
   OTP_SECRET: raw.OTP_SECRET ?? ephemeralOtpSecret,
-  ALLOWED_ORIGINS: Array.from(new Set([...baseOrigins, ...devOrigins])),
+  ALLOWED_ORIGINS: Array.from(new Set([...baseOrigins, ...devOrigins, ...vercelOrigins])),
   MAX_UPLOAD_BYTES: raw.MAX_UPLOAD_MB * 1024 * 1024,
-  UPLOAD_ABS_DIR: path.resolve(process.cwd(), raw.UPLOAD_DIR),
-  STORAGE_ABS_DIR: path.resolve(process.cwd(), raw.STORAGE_DIR),
+  UPLOAD_ABS_DIR:
+    isVercel && raw.UPLOAD_DIR === './uploads'
+      ? path.join(os.tmpdir(), 'bilzet-uploads')
+      : path.resolve(process.cwd(), raw.UPLOAD_DIR),
+  STORAGE_ABS_DIR:
+    isVercel && raw.STORAGE_DIR === './storage'
+      ? path.join(os.tmpdir(), 'bilzet-storage')
+      : path.resolve(process.cwd(), raw.STORAGE_DIR),
   GOOGLE_REDIRECT_URI: resolvedGoogleRedirectUri,
   GOOGLE_OAUTH_CONFIGURED:
     !googlePlaceholders.has(raw.GOOGLE_CLIENT_ID.trim().toLowerCase()) &&

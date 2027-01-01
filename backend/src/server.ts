@@ -5,20 +5,26 @@ import { prisma } from './lib/prisma.js';
 
 const app = createApp();
 
-const server = app.listen(env.PORT, env.HOST, () => {
-  logger.info(
-    { port: env.PORT, host: env.HOST, env: env.NODE_ENV, devOtpConsole: env.DEV_OTP_CONSOLE },
-    'RetailPOS Enterprise API server listening'
-  );
-});
+// Export Express instance for Vercel serverless runtime
+export default app;
 
-async function shutdown(signal: string) {
-  logger.info({ signal }, 'Shutting down gracefully...');
-  server.close(async () => {
-    await prisma.$disconnect().catch(() => {});
-    process.exit(0);
+// Bind HTTP listener for local development and traditional Node hosting only
+if (!process.env.VERCEL) {
+  const server = app.listen(env.PORT, env.HOST, () => {
+    logger.info(
+      { port: env.PORT, host: env.HOST, env: env.NODE_ENV, devOtpConsole: env.DEV_OTP_CONSOLE },
+      'RetailPOS Enterprise API server listening'
+    );
   });
-}
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+  async function shutdown(signal: string) {
+    logger.info({ signal }, 'Shutting down gracefully...');
+    server.close(async () => {
+      await prisma.$disconnect().catch(() => {});
+      process.exit(0);
+    });
+  }
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
